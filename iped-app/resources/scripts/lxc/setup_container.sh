@@ -1,6 +1,7 @@
 #!/bin/bash
 # ==============================================================================
-# Script de Inicialização para Contêineres LXC - IPED Digital Forensic Tool
+# Script de Inicialização para Contêineres LXC (Ubuntu 26.04 LTS - Resolute)
+# IPED Digital Forensic Tool
 # ==============================================================================
 # Este script configura o ambiente Linux, instala todas as dependências,
 # compila as ferramentas nativas necessárias e configura os perfis do IPED.
@@ -10,11 +11,11 @@ set -e
 
 # --- Configurações de Ambiente (Não Interativo) ---
 export DEBIAN_FRONTEND=noninteractive
-export TZ="Brazil/East"
+export TZ="America/Sao_Paulo"
 export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
-export JAVA_HOME="/usr/lib/jvm/bellsoft-java25-full-amd64/"
-export LD_LIBRARY_PATH="/usr/lib/:/usr/local/lib/python3.9/dist-packages/jep/"
+export JAVA_HOME="/usr/lib/jvm/bellsoft-java25-full-amd64"
+export IPED_VENV="/opt/IPED/venv"
 
 # --- Funções Auxiliares de Log ---
 log_info() {
@@ -40,51 +41,63 @@ apt-get update && apt-get install -y \
     wget \
     gnupg \
     apt-utils \
-    apt-transport-https \
-    software-properties-common \
     jq \
     ca-certificates
 
 log_info "Atualizando certificados locais de segurança..."
 update-ca-certificates
 
-log_info "Configurando repositórios de terceiros..."
-# Python 3.9
-add-apt-repository ppa:deadsnakes/ppa -y
-
-# BellSoft Java JDK
+# BellSoft Java JDK (Liberica 25 Full com JavaFX)
 log_info "Configurando repositório BellSoft Java JDK..."
 mkdir -p /etc/apt/keyrings
-wget -q -O - https://download.bell-sw.com/pki/GPG-KEY-bellsoft | gpg --dearmor -o /etc/apt/keyrings/bellsoft.gpg
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/bellsoft.gpg] https://apt.bell-sw.com/ stable main" > /etc/apt/sources.list.d/bellsoft.list
+wget -q -O - https://download.bell-sw.com/pki/GPG-KEY-bellsoft | gpg --dearmor --yes -o /etc/apt/keyrings/bellsoft.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/bellsoft.gpg] https://apt.bell-sw.com/ stable main" > /etc/apt/sources.list.d/bellsoft.list
 
 # ==============================================================================
-# FASE 2: Instalação de Dependências APT
+# FASE 2: Instalação de Dependências APT (Ubuntu 26.04 - Resolute)
 # ==============================================================================
 log_info "Instalando dependências do sistema via APT..."
 apt-get update && apt-get install -y \
-    git build-essential autoconf automake autopoint libtool pkg-config yasm gettext flex byacc ant ant-optional cmake zlib1g-dev libncurses5-dev libcurl4-openssl-dev libexpat1-dev libreadline-dev wget unzip patch \
-    libaa1-dev libasound2-dev libcaca-dev libcdparanoia-dev libdca-dev libdirectfb-dev libenca-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev libgif-dev libgl1-mesa-dev libjack-jackd2-dev libopenal1 libpulse-dev libsdl1.2-dev libvdpau-dev libxinerama-dev libxv-dev libxvmc-dev libxxf86dga-dev libxxf86vm-dev librtmp-dev libsctp-dev libass-dev libfaac-dev libsmbclient-dev libtheora-dev libogg-dev libxvidcore-dev libspeex-dev libvpx-dev libdv4-dev \
-    libopencore-amrnb-dev libopencore-amrwb-dev libmp3lame-dev libtwolame-dev libmad0-dev libgsm1-dev libbs2b-dev liblzo2-dev ladspa-sdk libfaad-dev libmpg123-dev libopus-dev libbluray-dev libaacs-dev libjpeg-dev libtiff-dev libpng-dev libwmf-dev libheif-dev libwebp-dev librsvg2-dev libopenexr-dev libatomic1 vim less libparse-win32registry-perl \
-    tesseract-ocr tesseract-ocr-osd tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-deu tesseract-ocr-frk tesseract-ocr-ita graphviz bellsoft-java25-full mplayer rifiuti2 python3.9 python3.9-distutils python3-pip python3.9-dev sudo libssl-dev sed
-
-log_info "Configurando alternativas do sistema (rifiuti2 & python)..."
-update-alternatives --install /usr/bin/rifiuti rifiuti /usr/bin/rifiuti2 1
-update-alternatives --install /usr/bin/python python /usr/bin/python3.9 1
-update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.9 1
+    git build-essential autoconf automake autopoint libtool pkg-config gettext flex byacc ant ant-optional cmake patch unzip \
+    zlib1g-dev libncurses-dev libcurl4-openssl-dev libexpat1-dev libreadline-dev libssl-dev libsqlite3-dev libbz2-dev \
+    imagemagick fonts-urw-base35 libatomic1 vim less sudo sed libparse-win32registry-perl \
+    tesseract-ocr tesseract-ocr-osd tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-deu tesseract-ocr-fra tesseract-ocr-ita \
+    graphviz bellsoft-java25-full mplayer rifiuti2 \
+    python3 python3-venv python3-dev
 
 # ==============================================================================
-# FASE 3: Instalação de Dependências Python
+# FASE 3: Ambiente Virtual Python (PEP 668) e Dependências
 # ==============================================================================
-log_info "Atualizando pip, setuptools e wheel..."
-python -m pip install pip --upgrade
-python -m pip install setuptools wheel --upgrade
+log_info "Criando ambiente virtual Python em ${IPED_VENV}..."
+mkdir -p /opt/IPED
+python3 -m venv "$IPED_VENV"
+
+log_info "Atualizando pip, setuptools e wheel no venv..."
+"$IPED_VENV/bin/python" -m pip install --upgrade pip setuptools wheel
 
 log_info "Instalando dlib..."
-python -m pip install dlib==19.24.2 --no-build-isolation
+"$IPED_VENV/bin/python" -m pip install dlib
 
 log_info "Instalando pacotes Python adicionais (Jep, Numpy, face_recognition, OpenCV)..."
-python -m pip install jep==4.2.0 numpy==1.26.4 face_recognition opencv-python==4.11.0.86
+"$IPED_VENV/bin/python" -m pip install jep==4.4.0 numpy face_recognition opencv-python
+
+# Localiza site-packages e biblioteca nativa do JEP no venv
+PYTHON_SITE_PACKAGES=$("$IPED_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+JEP_DIR=$("$IPED_VENV/bin/python" -c 'import importlib.util; print(importlib.util.find_spec("jep").submodule_search_locations[0])')
+export PYTHONPATH="$PYTHON_SITE_PACKAGES"
+export LD_LIBRARY_PATH="/usr/lib:${JEP_DIR}"
+
+log_info "Persistindo variáveis de ambiente do IPED em /etc/profile.d/iped.sh e ldconfig..."
+cat <<EOF > /etc/profile.d/iped.sh
+export JAVA_HOME="${JAVA_HOME}"
+export IPED_VENV="${IPED_VENV}"
+export PATH="${IPED_VENV}/bin:\$PATH"
+export PYTHONPATH="${PYTHON_SITE_PACKAGES}"
+export LD_LIBRARY_PATH="/usr/lib:${JEP_DIR}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+EOF
+chmod 644 /etc/profile.d/iped.sh
+echo "$JEP_DIR" > /etc/ld.so.conf.d/iped-jep.conf
+ldconfig
 
 # ==============================================================================
 # FASE 4: Compilação e Instalação de Ferramentas Nativas
@@ -137,22 +150,15 @@ curl -L https://raw.githubusercontent.com/iped-docker/iped/master/resources/ewf.
     make install
 )
 
-# Compilação do ImageMagick para suporte avançado a processamento de imagens
-log_info "Compilando ImageMagick..."
-git clone --branch "7.1.1-21" https://github.com/ImageMagick/ImageMagick
-(
-    cd ImageMagick
-    ./configure --prefix=/usr
-    make -j$(nproc)
-    make install
-)
+# Atualiza o cache do linker dinâmico após compilar as bibliotecas nativas
+ldconfig
 
 # ==============================================================================
 # FASE 5: Instalação e Configuração do IPED
 # ==============================================================================
 # Configurações do repositório/release
 export IPED_REPO_OWNER="${IPED_REPO_OWNER:-filipesimoes}"
-export IPED_RELEASE_VERSION="${IPED_RELEASE_VERSION:-4.4.0-forked-1.1.0}"
+export IPED_RELEASE_VERSION="${IPED_RELEASE_VERSION:-4.4.0-forked-1.4.0}"
 export IPED_RELEASE_FILE="${IPED_RELEASE_FILE:-iped-${IPED_RELEASE_VERSION}.tar.gz}"
 
 log_info "Baixando release do IPED de ${IPED_REPO_OWNER}/${IPED_RELEASE_VERSION}..."
@@ -171,7 +177,7 @@ else
 fi
 
 # Cria link simbólico geral para a pasta da versão extraída
-ls | grep "iped-" | xargs -i sh -c 'ln -s "{}" iped'
+ln -sfn "iped-${IPED_RELEASE_VERSION}" iped
 cd iped
 
 # --- Configurações Básicas em LocalConfig.txt ---
@@ -183,7 +189,6 @@ sed -i -e "s/outputOnSSD =.*/outputOnSSD = false/" LocalConfig.txt
 sed -i -e "s/numThreads =.*/numThreads = 8/" LocalConfig.txt
 sed -i -e "s/#hashesDB =.*/hashesDB = \/mnt\/hashesdb\/iped-hashes.db/" LocalConfig.txt
 sed -i -e "s/#tskJarPath =.*/tskJarPath = \/usr\/share\/java\/sleuthkit-4.12.0.jar/" LocalConfig.txt
-sed -i -e "s/mplayerPath =.*/mplayerPath = \/usr\/bin\/mplayer/" LocalConfig.txt
 
 # --- Configurações Regionais do Gráfico ---
 sed -i -e "s/\"phone-region\":.*/\"phone-region\":\"BR\",/" conf/GraphConfig.json
@@ -191,7 +196,7 @@ sed -i -e "s/\"phone-region\":.*/\"phone-region\":\"BR\",/" conf/GraphConfig.jso
 # --- Perfil: fastrobust ---
 log_info "Configurando o perfil 'fastrobust'..."
 cp -r profiles/forensic profiles/fastrobust
-echo "parseUnknown = false" >> profiles/fastrobust/conf/ParsingTaskConfig.txt
+echo "parseUnknownFiles = false" >> profiles/fastrobust/conf/ParsingTaskConfig.txt
 echo "excludeKnown = true" >> profiles/fastrobust/conf/HashDBLookupConfig.txt
 echo "robustImageReading = true" >> profiles/fastrobust/conf/FileSystemConfig.txt
 echo "enableExternalParsing = true" >> profiles/fastrobust/conf/ParsingTaskConfig.txt
@@ -208,14 +213,49 @@ echo "enableExternalParsing = true" >> profiles/pedorobust/conf/ParsingTaskConfi
 log_info "Configurando o perfil 'ocr'..."
 cp -r profiles/pedo profiles/ocr
 echo "excludeKnown = true" >> profiles/ocr/conf/HashDBLookupConfig.txt
-echo "enableOCR = true" >> profiles/ocr/conf/OCRConfig.txt
+echo "enableOCR = true" >> profiles/ocr/IPEDConfig.txt
 
 # Substituição do JAR JEP (Java Embedded Python) para evitar falhas JNI
 log_info "Instalando jar correto do JEP..."
-cp /usr/local/lib/python3.9/dist-packages/jep/jep-4.2.0.jar lib/jep-4.0.3.jar
+JEP_JAR_SRC=$(find "$JEP_DIR" -maxdepth 1 -name "jep-*.jar" | head -n 1)
+JEP_JAR_IN_LIB=$(find lib/ -name "jep-*.jar" | head -n 1)
+if [ -n "$JEP_JAR_SRC" ]; then
+    cp "$JEP_JAR_SRC" "${JEP_JAR_IN_LIB:-lib/jep-4.0.3.jar}"
+else
+    log_warn "JAR do JEP não encontrado em ${JEP_DIR}."
+fi
 
 # ==============================================================================
-# FASE 6: Limpeza e Finalização
+# FASE 6: Login Automático no Console da UI do Proxmox
+# ==============================================================================
+log_info "Configurando login automático (root) no console do Proxmox..."
+mkdir -p /etc/systemd/system/console-getty.service.d
+cat <<'EOF' > /etc/systemd/system/console-getty.service.d/override.conf
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,57600,38400,9600 - ${TERM}
+EOF
+
+mkdir -p /etc/systemd/system/container-getty@1.service.d
+cat <<'EOF' > /etc/systemd/system/container-getty@1.service.d/override.conf
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear - ${TERM}
+EOF
+
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+cat <<'EOF' > /etc/systemd/system/getty@tty1.service.d/override.conf
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
+EOF
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+
+# ==============================================================================
+# FASE 7: Limpeza e Finalização
 # ==============================================================================
 log_info "Limpando arquivos temporários e cache do APT..."
 rm -rfv "${PKGTMPDIR:?}"/* && apt-get clean && rm -rfv /var/lib/apt/lists/*

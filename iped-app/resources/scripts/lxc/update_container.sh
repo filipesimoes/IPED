@@ -1,6 +1,7 @@
 #!/bin/bash
 # ==============================================================================
-# Script de Atualização para Contêineres LXC - IPED Digital Forensic Tool
+# Script de Atualização para Contêineres LXC (Ubuntu 26.04 LTS - Resolute)
+# IPED Digital Forensic Tool
 # ==============================================================================
 # Este script atualiza o IPED para uma nova versão dentro do contêiner LXC,
 # mantendo backup das configurações anteriores e reaplicando as customizações.
@@ -10,11 +11,11 @@ set -e
 
 # --- Configurações de Ambiente (Não Interativo) ---
 export DEBIAN_FRONTEND=noninteractive
-export TZ="Brazil/East"
+export TZ="America/Sao_Paulo"
 export LANG="C.UTF-8"
 export LC_ALL="C.UTF-8"
-export JAVA_HOME="/usr/lib/jvm/bellsoft-java25-full-amd64/"
-export LD_LIBRARY_PATH="/usr/lib/:/usr/local/lib/python3.9/dist-packages/jep/"
+export JAVA_HOME="/usr/lib/jvm/bellsoft-java25-full-amd64"
+export IPED_VENV="${IPED_VENV:-/opt/IPED/venv}"
 
 # --- Funções Auxiliares de Log ---
 log_info() {
@@ -44,7 +45,7 @@ if [ -z "$1" ]; then
         log_info "Última versão identificada: ${IPED_RELEASE_VERSION}"
     else
         log_warn "Não foi possível obter a última versão automaticamente via API do GitHub."
-        log_error "Uso: $0 <versão_do_iped> (exemplo: $0 4.3.1)"
+        log_error "Uso: $0 <versão_do_iped> (exemplo: $0 4.4.0-forked-1.4.0)"
         exit 1
     fi
 else
@@ -156,7 +157,6 @@ sed -i -e "s/outputOnSSD =.*/outputOnSSD = false/" LocalConfig.txt
 sed -i -e "s/numThreads =.*/numThreads = 8/" LocalConfig.txt
 sed -i -e "s/#hashesDB =.*/hashesDB = \/mnt\/hashesdb\/iped-hashes.db/" LocalConfig.txt
 sed -i -e "s/#tskJarPath =.*/tskJarPath = \/usr\/share\/java\/sleuthkit-4.12.0.jar/" LocalConfig.txt
-sed -i -e "s/mplayerPath =.*/mplayerPath = \/usr\/bin\/mplayer/" LocalConfig.txt
 
 # --- Configurações Regionais do Gráfico ---
 sed -i -e "s/\"phone-region\":.*/\"phone-region\":\"BR\",/" conf/GraphConfig.json
@@ -166,7 +166,7 @@ log_info "Recriando perfis customizados baseados nos novos templates..."
 
 # fastrobust
 cp -r profiles/forensic profiles/fastrobust
-echo "parseUnknown = false" >> profiles/fastrobust/conf/ParsingTaskConfig.txt
+echo "parseUnknownFiles = false" >> profiles/fastrobust/conf/ParsingTaskConfig.txt
 echo "excludeKnown = true" >> profiles/fastrobust/conf/HashDBLookupConfig.txt
 echo "robustImageReading = true" >> profiles/fastrobust/conf/FileSystemConfig.txt
 echo "enableExternalParsing = true" >> profiles/fastrobust/conf/ParsingTaskConfig.txt
@@ -181,7 +181,7 @@ echo "enableExternalParsing = true" >> profiles/pedorobust/conf/ParsingTaskConfi
 # ocr
 cp -r profiles/pedo profiles/ocr
 echo "excludeKnown = true" >> profiles/ocr/conf/HashDBLookupConfig.txt
-echo "enableOCR = true" >> profiles/ocr/conf/OCRConfig.txt
+echo "enableOCR = true" >> profiles/ocr/IPEDConfig.txt
 
 # --- Restauração Opcional de Perfis Customizados Não-Padrão ou Arquivos Modificados ---
 if [ -d "$BACKUP_DIR" ]; then
@@ -194,13 +194,24 @@ fi
 # FASE 4: Configuração do JEP (Java Embedded Python)
 # ==============================================================================
 log_info "Instalando jar correto do JEP para evitar falhas JNI..."
+JEP_JAR_SRC=""
+if [ -x "${IPED_VENV}/bin/python" ]; then
+    JEP_DIR=$("${IPED_VENV}/bin/python" -c 'import importlib.util; s = importlib.util.find_spec("jep"); print(s.submodule_search_locations[0] if s else "")' 2>/dev/null || true)
+    if [ -n "$JEP_DIR" ]; then
+        JEP_JAR_SRC=$(find "$JEP_DIR" -maxdepth 1 -name "jep-*.jar" | head -n 1)
+    fi
+fi
+if [ -z "$JEP_JAR_SRC" ]; then
+    JEP_JAR_SRC=$(find /usr/local/lib/python*/dist-packages/jep -maxdepth 1 -name "jep-*.jar" 2>/dev/null | head -n 1 || true)
+fi
+
 JEP_JAR_IN_LIB=$(find lib/ -name "jep-*.jar" | head -n 1)
-if [ -n "$JEP_JAR_IN_LIB" ]; then
-    log_info "Substituindo JEP jar localizado em: ${JEP_JAR_IN_LIB}"
-    cp /usr/local/lib/python3.9/dist-packages/jep/jep-4.2.0.jar "$JEP_JAR_IN_LIB"
+if [ -n "$JEP_JAR_SRC" ]; then
+    TARGET_JEP_JAR="${JEP_JAR_IN_LIB:-lib/jep-4.0.3.jar}"
+    log_info "Substituindo JEP jar (${JEP_JAR_SRC} -> ${TARGET_JEP_JAR})..."
+    cp "$JEP_JAR_SRC" "$TARGET_JEP_JAR"
 else
-    log_warn "Nenhum jar do JEP encontrado em lib/. Copiando como lib/jep-4.0.3.jar por compatibilidade..."
-    cp /usr/local/lib/python3.9/dist-packages/jep/jep-4.2.0.jar lib/jep-4.0.3.jar
+    log_warn "Nenhum jar do JEP encontrado no venv (${IPED_VENV}) ou no sistema. Pulei a substituição."
 fi
 
 log_info "Atualização concluída com sucesso para a versão ${IPED_RELEASE_VERSION}!"
