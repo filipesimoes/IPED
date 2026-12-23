@@ -23,7 +23,7 @@ package iped.engine;
  */
 public class Version {
 
-    public static String APP_VERSION = "4.4.0-forked-1.4.0";
+    public static String APP_VERSION = "4.4.0-forked-1.5.0-SNAPSHOT";
     private static String APP_NAME_PREFIX = "IPED";
     public static String APP_NAME = APP_NAME_PREFIX + " " + APP_VERSION;
     public static String APP_EXT = "IPED";
