@@ -1,7 +1,10 @@
 package iped.engine.webapi;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
+import java.util.Collections;
+import java.util.Set;
 import java.util.logging.ConsoleHandler;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -12,7 +15,11 @@ import org.glassfish.jersey.server.ResourceConfig;
 import org.json.simple.parser.ParseException;
 
 import io.swagger.jaxrs.config.BeanConfig;
+import io.swagger.models.Swagger;
+import io.swagger.models.auth.ApiKeyAuthDefinition;
+import io.swagger.models.auth.In;
 import iped.engine.Version;
+import iped.engine.webapi.filter.ApiSecurityConfig;
 
 /**
  * Main class.
@@ -21,6 +28,42 @@ import iped.engine.Version;
 public class Main {
 
     private static final Logger LOGGER = Logger.getLogger(Main.class.getName());
+
+    private static volatile ApiSecurityConfig securityConfig = ApiSecurityConfig.defaultConfig();
+
+    public static ApiSecurityConfig getSecurityConfig() {
+        return securityConfig;
+    }
+
+    public static void setSecurityConfig(ApiSecurityConfig config) {
+        securityConfig = config != null ? config : ApiSecurityConfig.defaultConfig();
+    }
+
+    public static ResourceConfig createResourceConfig(ApiSecurityConfig config) {
+        setSecurityConfig(config);
+
+        String resources = Main.class.getPackageName();
+        BeanConfig beanConfig = new BeanConfig() {
+            @Override
+            public Swagger configure(Swagger swagger) {
+                Swagger configured = super.configure(swagger);
+                if (configured != null) {
+                    configured.addSecurityDefinition("bearerAuth",
+                            new ApiKeyAuthDefinition("Authorization", In.HEADER));
+                }
+                return configured;
+            }
+        };
+        beanConfig.setVersion(Version.APP_VERSION);
+        beanConfig.setSchemes(new String[] { "http" });
+        beanConfig.setBasePath("/");
+        beanConfig.setResourcePackage(resources);
+        beanConfig.setScan(true);
+
+        return new ResourceConfig().packages(resources)
+                .register(io.swagger.jaxrs.listing.ApiListingResource.class)
+                .register(io.swagger.jaxrs.listing.SwaggerSerializers.class);
+    }
 
     /**
      * Starts Grizzly HTTP server exposing JAX-RS resources defined in this
@@ -32,18 +75,15 @@ public class Main {
      */
     public static HttpServer startServer(String host, int port, String urlToAskSources)
             throws IOException, ParseException {
-        // create a resource config that scans for JAX-RS resources and providers
-        // in gpinf.api package
-        String resources = Main.class.getPackageName();
-        BeanConfig beanConfig = new BeanConfig();
-        beanConfig.setVersion(Version.APP_VERSION);
-        beanConfig.setSchemes(new String[] { "http" });
-        beanConfig.setBasePath("/");
-        beanConfig.setResourcePackage(resources);
-        beanConfig.setScan(true);
-        final ResourceConfig rc = new ResourceConfig().packages(resources)
-                .register(io.swagger.jaxrs.listing.ApiListingResource.class)
-                .register(io.swagger.jaxrs.listing.SwaggerSerializers.class);
+        return startServer(host, port, urlToAskSources, ApiSecurityConfig.defaultConfig());
+    }
+
+    public static HttpServer startServer(String host, int port, String urlToAskSources, ApiSecurityConfig config)
+            throws IOException, ParseException {
+        ApiSecurityConfig effectiveConfig = config != null ? config : ApiSecurityConfig.defaultConfig();
+        warnIfExposedWithoutAuth(host, effectiveConfig);
+
+        final ResourceConfig rc = createResourceConfig(effectiveConfig);
 
         Sources.init(urlToAskSources);
 
@@ -60,6 +100,22 @@ public class Main {
         return GrizzlyHttpServerFactory.createHttpServer(URI.create("http://" + host + ":" + port), rc);
     }
 
+    private static void warnIfExposedWithoutAuth(String host, ApiSecurityConfig config) {
+        if (config.hasApiToken()) {
+            return;
+        }
+        try {
+            InetAddress addr = InetAddress.getByName(host);
+            if (!addr.isLoopbackAddress()) {
+                LOGGER.warning("IPED Web API is binding to non-loopback address '" + host
+                        + "' without --api-token (or IPED_API_TOKEN). Consider setting a Bearer token for security.");
+            }
+        } catch (Exception e) {
+            LOGGER.warning("IPED Web API is binding to '" + host
+                    + "' without --api-token (or IPED_API_TOKEN). Consider setting a Bearer token for security.");
+        }
+    }
+
     /**
      * Main method.
      * 
@@ -68,9 +124,13 @@ public class Main {
      */
     public static void main(String[] args) throws Exception {
         try {
-            String host = "0.0.0.0";
+            String host = "127.0.0.1";
             int port = 8080;
             String urlToAskSources = null;
+            String apiToken = System.getenv(ApiSecurityConfig.ENV_API_TOKEN);
+            boolean readOnly = false;
+            Set<String> corsOrigins = Collections.emptySet();
+            int maxSearchLimit = ApiSecurityConfig.DEFAULT_MAX_SEARCH_LIMIT;
 
             for (String arg : args) {
                 if (arg.startsWith("--host=")) {
@@ -82,6 +142,18 @@ public class Main {
                 } else if (arg.startsWith("--sources=")) {
                     urlToAskSources = arg.substring("--sources=".length());
 
+                } else if (arg.startsWith("--api-token=")) {
+                    apiToken = arg.substring("--api-token=".length());
+
+                } else if (arg.equals("--read-only")) {
+                    readOnly = true;
+
+                } else if (arg.startsWith("--cors-origins=")) {
+                    corsOrigins = ApiSecurityConfig.parseCorsOrigins(arg.substring("--cors-origins=".length()));
+
+                } else if (arg.startsWith("--max-search-limit=")) {
+                    maxSearchLimit = Integer.parseInt(arg.substring("--max-search-limit=".length()));
+
                 } else {
                     printHelp();
                     System.exit(-1);
@@ -92,7 +164,8 @@ public class Main {
                 printHelp();
                 System.exit(-1);
             }
-            startServer(host, port, urlToAskSources);
+            ApiSecurityConfig config = new ApiSecurityConfig(apiToken, readOnly, corsOrigins, maxSearchLimit);
+            startServer(host, port, urlToAskSources, config);
             System.out.println(String.format("Jersey app started with WADL available at \n%sapplication.wadl\n",
                     "http://" + host + ":" + port + "/"));
         } catch (Throwable e) {
@@ -102,8 +175,12 @@ public class Main {
     }
 
     public static void printHelp() {
-        System.out.println("--sources=(URL|Path)\tfile or url with json: {sources: [{id, path}...], configuration}");
-        System.out.println("--host=\t\tdefault:0.0.0.0");
-        System.out.println("--port=\t\tdefault:8080");
+        System.out.println("--sources=(URL|Path)\t\tfile or url with json: {sources: [{id, path}...], configuration}");
+        System.out.println("--host=<addr>\t\t\tbind address (default: 127.0.0.1)");
+        System.out.println("--port=<port>\t\t\tHTTP port (default: 8080)");
+        System.out.println("--api-token=<token>\t\tenable Bearer token auth (or env IPED_API_TOKEN)");
+        System.out.println("--read-only\t\t\tblock mutating endpoints with 403 Forbidden");
+        System.out.println("--cors-origins=<list>\t\tcomma-separated allowed origins or '*'");
+        System.out.println("--max-search-limit=<n>\t\tmaximum /v2/search page size (default: 1000)");
     }
 }

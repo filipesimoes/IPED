@@ -41,7 +41,7 @@ public class IPEDMultiSource extends IPEDSource {
 
     private static Logger LOGGER = LoggerFactory.getLogger(IPEDMultiSource.class);
 
-    private static ArrayList<Integer> baseDocCache = new ArrayList<Integer>();
+    private final List<Integer> baseDocCache = new ArrayList<Integer>();
 
     List<IPEDSource> cases = new ArrayList<>();
 
@@ -144,6 +144,23 @@ public class IPEDMultiSource extends IPEDSource {
     }
 
     public void init() {
+
+        totalItens = 0;
+        baseDocCache.clear();
+        leafCategories.clear();
+        descendantsCategories.clear();
+        keywords.clear();
+        analyzerVersions.clear();
+        evidenceUUIDs.clear();
+
+        if (reader != null) {
+            try {
+                reader.close();
+            } catch (IOException e) {
+                LOGGER.warn("Error closing previous MultiReader", e);
+            }
+            reader = null;
+        }
 
         int i = 0;
         for (IPEDSource iCase : cases)

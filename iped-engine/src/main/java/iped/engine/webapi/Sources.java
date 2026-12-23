@@ -10,11 +10,18 @@ import java.io.InputStreamReader;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
+import javax.ws.rs.BadRequestException;
+import javax.ws.rs.ClientErrorException;
 import javax.ws.rs.GET;
+import javax.ws.rs.NotFoundException;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
@@ -45,17 +52,23 @@ public class Sources {
 
     private static Logger LOGGER = Logger.getLogger(Sources.class.getName());
 
-    public static IPEDMultiSource multiSource = null;
-    public static Map<Integer, String> sourceIntToString;
-    public static Map<String, Integer> sourceStringToInt;
-    public static Map<String, String> sourcePathToStringID;
+    public static volatile IPEDMultiSource multiSource = null;
+    public static Map<Integer, String> sourceIntToString = new ConcurrentHashMap<>();
+    public static Map<String, Integer> sourceStringToInt = new ConcurrentHashMap<>();
+    public static Map<String, String> sourcePathToStringID = new ConcurrentHashMap<>();
+
+    private static final ReentrantReadWriteLock LOCK = new ReentrantReadWriteLock();
+    private static final AtomicLong GENERATION = new AtomicLong(0);
+
+    public static long getGeneration() {
+        return GENERATION.get();
+    }
+
+    public static ReentrantReadWriteLock.ReadLock readLock() {
+        return LOCK.readLock();
+    }
 
     public static void init(String urlToAskSources) throws IOException, ParseException {
-        sourceIntToString = new HashMap<Integer, String>();
-        sourceStringToInt = new HashMap<String, Integer>();
-        sourcePathToStringID = new HashMap<String, String>();
-
-        List<IIPEDSource> sources = new ArrayList<IIPEDSource>();
         JSONObject sourcesConfig = askSources(urlToAskSources);
         String configurationPath = (String) sourcesConfig.get("configuration");
         if (configurationPath != null) {
@@ -63,81 +76,168 @@ public class Sources {
             Configuration.getInstance().loadConfigurables(configurationPath, true);
         }
 
+        Map<String, IPEDSource> namedSources = new LinkedHashMap<>();
         JSONArray sourcesArr = (JSONArray) sourcesConfig.get("sources");
         for (Object object : sourcesArr) {
             JSONObject jsonobj = (JSONObject) object;
             String id = (String) jsonobj.get("id");
             File file = new File((String) jsonobj.get("path"));
 
-            sourcePathToStringID.put(file.toString(), id);
-
+            if (namedSources.containsKey(id)) {
+                throw new RuntimeException("duplicated id: " + id);
+            }
             if (configurationPath == null) {
                 configurationPath = file.getAbsolutePath() + File.separator + "iped";
             }
 
-            IIPEDSource source = new IPEDSource(file);
-            sources.add(source);
+            IPEDSource source = new IPEDSource(file);
+            namedSources.put(id, source);
         }
 
-        multiSource = new IPEDMultiSource(sources);
-        // filling maps using path, to avoid relying on provided order
-        for (int i = 0; i < multiSource.getAtomicSources().size(); i++) {
-            IIPEDSource source = multiSource.getAtomicSourceBySourceId(i);
-            String path = source.getCaseDir().toString();
-            String id = sourcePathToStringID.get(path);
-            if (sourceStringToInt.containsKey(id)) {
-                throw new RuntimeException("duplicated id: " + id);
+        initFromSources(namedSources);
+    }
+
+    public static void initFromSources(Map<String, IPEDSource> namedSources) {
+        LOCK.writeLock().lock();
+        try {
+            ConcurrentHashMap<Integer, String> intToStr = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Integer> strToInt = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, String> pathToId = new ConcurrentHashMap<>();
+
+            List<IIPEDSource> sources = new ArrayList<>();
+            for (Map.Entry<String, IPEDSource> entry : namedSources.entrySet()) {
+                String id = entry.getKey();
+                IPEDSource source = entry.getValue();
+                if (id == null || id.isBlank()) {
+                    throw new IllegalArgumentException("Source id cannot be null or blank");
+                }
+                if (strToInt.containsKey(id)) {
+                    throw new RuntimeException("duplicated id: " + id);
+                }
+                if (source.getCaseDir() != null) {
+                    pathToId.put(source.getCaseDir().toString(), id);
+                }
+                int idx = sources.size();
+                sources.add(source);
+                strToInt.put(id, idx);
+                intToStr.put(idx, id);
             }
-            sourceStringToInt.put(id, i);
-            sourceIntToString.put(i, id);
+
+            IPEDMultiSource newMulti = new IPEDMultiSource(sources);
+            sourceIntToString = intToStr;
+            sourceStringToInt = strToInt;
+            sourcePathToStringID = pathToId;
+            multiSource = newMulti;
+            GENERATION.incrementAndGet();
+        } finally {
+            LOCK.writeLock().unlock();
         }
     }
 
     public static IIPEDSource getSource(String sourceID) {
-        int id = sourceStringToInt.get(sourceID);
-        return multiSource.getAtomicSourceBySourceId(id);
+        if (sourceID == null || sourceID.isBlank()) {
+            throw new NotFoundException("Source not found: " + sourceID);
+        }
+        LOCK.readLock().lock();
+        try {
+            IPEDMultiSource ms = multiSource;
+            Integer id = sourceStringToInt != null ? sourceStringToInt.get(sourceID) : null;
+            if (ms == null || id == null || id < 0 || id >= ms.getAtomicSources().size()) {
+                throw new NotFoundException("Source not found: " + sourceID);
+            }
+            return ms.getAtomicSourceBySourceId(id);
+        } finally {
+            LOCK.readLock().unlock();
+        }
+    }
+
+    public static IPEDSource getIPEDSource(String sourceID) {
+        return (IPEDSource) getSource(sourceID);
+    }
+
+    public static List<String> getLoadedSourceIds() {
+        LOCK.readLock().lock();
+        try {
+            IPEDMultiSource ms = multiSource;
+            if (ms == null) {
+                return Collections.emptyList();
+            }
+            List<String> ids = new ArrayList<>();
+            for (IPEDSource src : ms.getAtomicSources()) {
+                String strId = sourceIntToString.get(src.getSourceId());
+                if (strId != null) {
+                    ids.add(strId);
+                }
+            }
+            return ids;
+        } finally {
+            LOCK.readLock().unlock();
+        }
     }
 
     @ApiOperation(value = "List sources")
     @GET
     @Produces(MediaType.APPLICATION_JSON)
     public static DataListJSON<SourceJSON> listSources() throws TskCoreException, IOException {
-        List<SourceJSON> data = new ArrayList<SourceJSON>();
-        for (IIPEDSource source : multiSource.getAtomicSources()) {
-            int id = source.getSourceId();
-            String sourceID = sourceIntToString.get(id);
-            data.add(getone(sourceID));
+        LOCK.readLock().lock();
+        try {
+            List<SourceJSON> data = new ArrayList<SourceJSON>();
+            if (multiSource != null) {
+                for (IIPEDSource source : multiSource.getAtomicSources()) {
+                    int id = source.getSourceId();
+                    String sourceID = sourceIntToString.get(id);
+                    data.add(getone(sourceID));
+                }
+            }
+            return new DataListJSON<SourceJSON>(data);
+        } finally {
+            LOCK.readLock().unlock();
         }
-        return new DataListJSON<SourceJSON>(data);
     }
 
     @ApiOperation(value = "Add source")
     @POST
     @Produces(MediaType.APPLICATION_JSON)
-    public synchronized static Response addSource(@ApiParam(required = true) SourceJSON sourcejson) {
+    public static Response addSource(@ApiParam(required = true) SourceJSON sourcejson) {
+        if (sourcejson == null || sourcejson.getId() == null || sourcejson.getId().isBlank()
+                || sourcejson.getPath() == null || sourcejson.getPath().isBlank()) {
+            throw new BadRequestException("Both 'id' and 'path' are required");
+        }
         String id = sourcejson.getId();
         String path = sourcejson.getPath();
-        if (sourceStringToInt.containsKey(id)) {
-            throw new RuntimeException("duplicated id: " + id);
-        }
-        sourcePathToStringID.put(path, id);
 
-        List<IPEDSource> sources = multiSource.getAtomicSources();
-        int last = sources.size();
-        sources.add(new IPEDSource(new File(path)));
-        if (last + 1 != sources.size()) {
-            throw new RuntimeException("concurrency error adding source");
-        }
-        multiSource.init();
-        IIPEDSource source = multiSource.getAtomicSourceBySourceId(last);
-        String realpath = source.getCaseDir().toString();
-        if (!path.equals(realpath)) {
-            throw new RuntimeException("error adding source; expected " + path + " got " + realpath);
-        }
-        sourceStringToInt.put(id, last);
-        sourceIntToString.put(last, id);
+        LOCK.writeLock().lock();
+        try {
+            if (sourceStringToInt.containsKey(id)) {
+                throw new ClientErrorException("Duplicated source id: " + id, Response.Status.CONFLICT);
+            }
 
-        return Response.ok().build();
+            IPEDSource newSource = new IPEDSource(new File(path));
+            if (multiSource == null) {
+                Map<String, IPEDSource> single = new LinkedHashMap<>();
+                single.put(id, newSource);
+                initFromSources(single);
+                return Response.ok().build();
+            }
+
+            List<IPEDSource> sources = multiSource.getAtomicSources();
+            int last = sources.size();
+            sources.add(newSource);
+            try {
+                multiSource.init();
+            } catch (RuntimeException e) {
+                sources.remove(last);
+                throw e;
+            }
+            sourcePathToStringID.put(newSource.getCaseDir().toString(), id);
+            sourceStringToInt.put(id, last);
+            sourceIntToString.put(last, id);
+            GENERATION.incrementAndGet();
+
+            return Response.ok().build();
+        } finally {
+            LOCK.writeLock().unlock();
+        }
     }
 
     @ApiOperation(value = "Get source's properties")
