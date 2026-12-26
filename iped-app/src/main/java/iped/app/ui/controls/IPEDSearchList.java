@@ -19,7 +19,7 @@ import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.table.AbstractTableModel;
 
-import iped.app.metadata.ValueCount;
+import iped.engine.metadata.ValueCount;
 
 public class IPEDSearchList<E> extends JPanel {
     private static final long serialVersionUID = -6552496361510386212L;

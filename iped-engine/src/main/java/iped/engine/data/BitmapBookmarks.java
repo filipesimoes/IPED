@@ -303,10 +303,16 @@ public class BitmapBookmarks implements IBookmarks {
     }
 
     public synchronized void setBookmarkComment(int bookmarkId, String comment) {
+        if (bookmarkId < 0) {
+            return;
+        }
         bookmarkComments.put(bookmarkId, comment);
     }
 
     public String getBookmarkComment(int bookmarkId) {
+        if (bookmarkId < 0) {
+            return null;
+        }
         return bookmarkComments.get(bookmarkId);
     }
 

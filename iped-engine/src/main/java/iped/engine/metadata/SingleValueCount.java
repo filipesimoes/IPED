@@ -1,15 +1,19 @@
-package iped.app.metadata;
+package iped.engine.metadata;
 
 import java.text.NumberFormat;
 
 import iped.utils.LocalizedFormat;
 
 public class SingleValueCount extends ValueCount implements Comparable<SingleValueCount> {
-    double value;
+    protected double value;
 
-    SingleValueCount(double value) {
+    public SingleValueCount(double value) {
         super(null, 0, 0);
         this.value = value;
+    }
+
+    public double getNumericValue() {
+        return value;
     }
 
     @Override
@@ -17,7 +21,7 @@ public class SingleValueCount extends ValueCount implements Comparable<SingleVal
         NumberFormat nf = LocalizedFormat.getNumberInstance();
         StringBuilder sb = new StringBuilder();
         sb.append(nf.format(value));
-        sb.append(" ("); //$NON-NLS-1$
+        sb.append(" (");
         sb.append(nf.format(count));
         sb.append(')');
         return sb.toString();
@@ -29,6 +33,12 @@ public class SingleValueCount extends ValueCount implements Comparable<SingleVal
         return nf.format(value);
     }
 
+    @Override
+    public String getRawVal() {
+        return Double.toString(value);
+    }
+
+    @Override
     public int compareTo(SingleValueCount o) {
         return Double.compare(value, o.value);
     }

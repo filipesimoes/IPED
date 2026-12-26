@@ -12,8 +12,8 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Query;
 
 import iped.app.metadata.MetadataSearch;
-import iped.app.metadata.ValueCount;
 import iped.app.metadata.ValueCountQueryFilter;
+import iped.engine.metadata.ValueCount;
 import iped.app.ui.controls.table.MetadataValueSearchList;
 import iped.app.ui.filters.EqualsFilter;
 import iped.app.ui.filters.StartsWithFilter;

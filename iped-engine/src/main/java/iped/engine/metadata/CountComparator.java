@@ -1,4 +1,4 @@
-package iped.app.metadata;
+package iped.engine.metadata;
 
 import java.util.Comparator;
 

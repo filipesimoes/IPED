@@ -1,15 +1,14 @@
-package iped.app.metadata;
+package iped.engine.metadata;
 
 import java.text.NumberFormat;
 
-import iped.app.ui.Messages;
 import iped.engine.localization.CategoryLocalization;
 import iped.utils.LocalizedFormat;
 
 public class ValueCount {
-    LookupOrd lo;
+    protected LookupOrd lo;
     protected int ord, count;
-    String cachedStringValue = null;
+    protected String cachedStringValue = null;
 
     public ValueCount(LookupOrd lo, int ord, int count) {
         this.lo = lo;
@@ -17,18 +16,28 @@ public class ValueCount {
         this.count = count;
     }
 
+    public String getRawVal() {
+        if (lo == null) {
+            return null;
+        }
+        try {
+            return lo.lookupOrd(ord);
+        } catch (Exception e) {
+            // LookupOrd gets invalid if UI is updated when processing (IndexReader closed)
+            return lo.getErrorFallback();
+        }
+    }
+
     public String getVal() {
         try {
             String val = lo.lookupOrd(ord);
-            if (lo.isCategory) {
+            if (lo.isCategory()) {
                 val = CategoryLocalization.getInstance().getLocalizedCategory(val);
             }
             return val;
-
         } catch (Exception e) {
-            // LookupOrd get invalid if UI is updated when processing (IndexReader closed)
-            // e.printStackTrace();
-            return Messages.getString("MetadataPanel.UpdateWarn"); //$NON-NLS-1$
+            // LookupOrd gets invalid if UI is updated when processing (IndexReader closed)
+            return lo != null ? lo.getErrorFallback() : "";
         }
     }
 
@@ -36,7 +45,7 @@ public class ValueCount {
     public String toString() {
         if (cachedStringValue == null) {
             NumberFormat nf = LocalizedFormat.getNumberInstance();
-            cachedStringValue = getVal() + " (" + nf.format(count) + ")"; //$NON-NLS-1$ //$NON-NLS-2$
+            cachedStringValue = getVal() + " (" + nf.format(count) + ")";
         }
         return cachedStringValue;
     }
@@ -66,5 +75,4 @@ public class ValueCount {
     public void incrementCount() {
         count++;
     }
-
 }

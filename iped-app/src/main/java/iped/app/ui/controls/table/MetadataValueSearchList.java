@@ -20,7 +20,7 @@ import javax.swing.table.JTableHeader;
 import javax.swing.table.TableColumnModel;
 
 import iped.app.metadata.MetadataSearch;
-import iped.app.metadata.ValueCount;
+import iped.engine.metadata.ValueCount;
 import iped.app.ui.App;
 import iped.app.ui.ResultTableModel;
 import iped.app.ui.TableHeaderFilterManager;

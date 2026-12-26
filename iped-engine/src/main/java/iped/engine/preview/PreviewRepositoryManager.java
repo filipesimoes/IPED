@@ -66,6 +66,23 @@ public class PreviewRepositoryManager {
     }
 
     /**
+     * Idempotently configures (if not already configured) and returns a read-only
+     * {@link PreviewRepository} for the given database folder.
+     */
+    public static synchronized PreviewRepository getOrConfigureReadOnly(File baseFolder)
+            throws SQLException, IOException {
+        File key = baseFolder.getCanonicalFile();
+        PreviewRepository existing = repositoryMap.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (!repositoryConfigMap.containsKey(key)) {
+            configure(baseFolder, true);
+        }
+        return get(baseFolder);
+    }
+
+    /**
      * Creates a singleton PreviewRepository instance for the given database folder.
      *
      * @param baseFolder The folder where the "previews.mv.db" file is or will be located.

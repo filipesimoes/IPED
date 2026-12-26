@@ -13,6 +13,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.ws.rs.BadRequestException;
 
 import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -20,6 +21,8 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.SimpleCollector;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSortField;
@@ -27,6 +30,7 @@ import org.apache.lucene.search.SortedSetSortField;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.util.FixedBitSet;
 
 import iped.data.IIPEDSource;
 import iped.engine.data.IPEDMultiSource;
@@ -70,29 +74,13 @@ public final class SearchV2Service {
         ReentrantReadWriteLock.ReadLock readLock = Sources.readLock();
         readLock.lock();
         try {
-            long generation = Sources.getGeneration();
-            IPEDMultiSource multiSource = Sources.multiSource;
-            if (multiSource == null || multiSource.getAtomicSources().isEmpty()) {
+            TargetSearchContext ctx = resolveTargetContext(req.getSources());
+            if (ctx == null) {
                 return new SearchV2Response(0L, TotalHits.Relation.EQUAL_TO.name(), Collections.emptyList(), null);
             }
 
-            // 1. Resolve target sources
-            List<String> resolvedSourceIds = resolveSourceIds(req.getSources());
-            List<IPEDSource> targetSources = new ArrayList<>(resolvedSourceIds.size());
-            for (String srcId : resolvedSourceIds) {
-                targetSources.add(Sources.getIPEDSource(srcId));
-            }
-
-            boolean singleSourceMode = targetSources.size() == 1;
-            boolean subsetMultiMode = !singleSourceMode
-                    && targetSources.size() < multiSource.getAtomicSources().size();
-            IIPEDSource targetCase = singleSourceMode ? targetSources.get(0) : multiSource;
-
-            // 2. Inspect schema across target sources
-            Map<String, FieldSchemaInfo> schema = SchemaInspector.inspect(targetSources);
-
             // 3. Build Sort specification and determine scoring requirement
-            SortPlan sortPlan = buildSortPlan(req.getSort(), schema);
+            SortPlan sortPlan = buildSortPlan(req.getSort(), ctx.schema);
             boolean effectiveIncludeScore = req.getIncludeScore() != null
                     ? req.getIncludeScore()
                     : sortPlan.sortsByScore;
@@ -101,118 +89,197 @@ public final class SearchV2Service {
 
             // 4. Decode and validate cursor if provided
             String queryText = req.getQuery() != null ? req.getQuery() : "";
-            int contextHash = CursorCodec.computeContextHash(resolvedSourceIds, queryText, req.getFilters(),
+            int contextHash = CursorCodec.computeContextHash(ctx.resolvedSourceIds, queryText, req.getFilters(),
                     req.getSort());
             DecodedCursor decodedCursor = null;
             if (req.getCursor() != null && !req.getCursor().isBlank()) {
-                decodedCursor = CursorCodec.decode(req.getCursor(), generation, contextHash);
+                decodedCursor = CursorCodec.decode(req.getCursor(), ctx.generation, contextHash);
                 if (sortPlan.sort != null && !(decodedCursor.scoreDoc instanceof FieldDoc)) {
                     throw new BadRequestException("Cursor is incompatible with requested sort");
                 }
             }
 
             // 5. Build final Lucene query
-            Query finalQuery = buildFinalQuery(targetCase, targetSources, subsetMultiMode, queryText,
-                    req.getFilters(), schema);
+            Query finalQuery = buildFinalQuery(ctx, queryText, req.getFilters());
 
-            // 6. Execute top-(limit + 1) search or searchAfter
-            IndexSearcher searcher = targetCase.getSearcher();
-            int fetchSize = limit + 1;
-            TopDocs topDocs = executeTopK(searcher, finalQuery, fetchSize, sortPlan.sort,
-                    decodedCursor != null ? decodedCursor.scoreDoc : null, effectiveIncludeScore);
-
-            ScoreDoc[] scoreDocs = topDocs.scoreDocs;
-            boolean hasMore = scoreDocs.length > limit;
-            int pageCount = Math.min(limit, scoreDocs.length);
-
-            // 7. Resolve total hits (carry over exact total from cursor when available)
-            long totalValue;
-            String totalRelation;
-            boolean hasExactTotal;
-            if (includeTotal) {
-                if (decodedCursor != null && decodedCursor.hasExactTotal) {
-                    totalValue = decodedCursor.exactTotal;
-                    totalRelation = TotalHits.Relation.EQUAL_TO.name();
-                    hasExactTotal = true;
-                } else if (topDocs.totalHits.relation() == TotalHits.Relation.EQUAL_TO) {
-                    totalValue = topDocs.totalHits.value();
-                    totalRelation = TotalHits.Relation.EQUAL_TO.name();
-                    hasExactTotal = true;
-                } else {
-                    totalValue = searcher.count(finalQuery);
-                    totalRelation = TotalHits.Relation.EQUAL_TO.name();
-                    hasExactTotal = true;
-                }
-            } else {
-                totalValue = topDocs.totalHits.value();
-                totalRelation = topDocs.totalHits.relation().name();
-                hasExactTotal = topDocs.totalHits.relation() == TotalHits.Relation.EQUAL_TO;
-            }
-
-            // 8. Build projection targets
-            List<ProjectionTarget> targets = new ArrayList<>(pageCount);
-            for (int i = 0; i < pageCount; i++) {
-                ScoreDoc sd = scoreDocs[i];
-                IPEDSource atomicSource;
-                String sourceIdStr;
-                int sourceLuceneId;
-                if (singleSourceMode) {
-                    atomicSource = targetSources.get(0);
-                    sourceIdStr = resolvedSourceIds.get(0);
-                    sourceLuceneId = sd.doc;
-                } else {
-                    atomicSource = (IPEDSource) multiSource.getAtomicSource(sd.doc);
-                    sourceIdStr = Sources.sourceIntToString.get(atomicSource.getSourceId());
-                    sourceLuceneId = sd.doc - multiSource.getBaseLuceneId(atomicSource);
-                }
-                int itemId = atomicSource.getId(sourceLuceneId);
-                Float scoreVal = effectiveIncludeScore ? sd.score : null;
-                targets.add(new ProjectionTarget(i, sourceIdStr, atomicSource, itemId, sourceLuceneId, scoreVal));
-            }
-
-            List<HitV2JSON> hits = FieldProjector.project(targets, req.getFields(), includeBookmarks, schema);
-
-            // 9. Encode nextCursor if more results exist
-            String nextCursor = null;
-            if (hasMore && pageCount > 0) {
-                ScoreDoc lastDoc = scoreDocs[pageCount - 1];
-                nextCursor = CursorCodec.encode(generation, contextHash, hasExactTotal, totalValue, lastDoc);
-            }
-
-            return new SearchV2Response(totalValue, totalRelation, hits, nextCursor);
+            return executePlannedSearch(ctx, finalQuery, limit, sortPlan, effectiveIncludeScore, includeTotal,
+                    includeBookmarks, req.getFields(), contextHash, decodedCursor);
         } finally {
             readLock.unlock();
         }
     }
 
-    private static List<String> resolveSourceIds(List<String> requestedSources) {
-        if (requestedSources == null || requestedSources.isEmpty()) {
-            return Sources.getLoadedSourceIds();
+    /**
+     * Resolves target sources, schema, and single/multi-source execution mode.
+     * Caller MUST hold {@link Sources#readLock()}.
+     *
+     * @return context, or {@code null} if no sources are loaded.
+     */
+    public static TargetSearchContext resolveTargetContext(List<String> requestedSources) {
+        long generation = Sources.getGeneration();
+        IPEDMultiSource multiSource = Sources.multiSource;
+        if (multiSource == null || multiSource.getAtomicSources().isEmpty()) {
+            return null;
         }
-        LinkedHashSet<String> unique = new LinkedHashSet<>();
-        for (String id : requestedSources) {
-            if (id != null && !id.isBlank()) {
-                // Validate existence immediately (throws 404 if unknown)
-                Sources.getIPEDSource(id);
-                unique.add(id);
-            }
+        List<String> resolvedSourceIds = resolveSourceIds(requestedSources);
+        List<IPEDSource> targetSources = new ArrayList<>(resolvedSourceIds.size());
+        for (String srcId : resolvedSourceIds) {
+            targetSources.add(Sources.getIPEDSource(srcId));
         }
-        if (unique.isEmpty()) {
-            return Sources.getLoadedSourceIds();
-        }
-        return new ArrayList<>(unique);
+        boolean singleSourceMode = targetSources.size() == 1;
+        boolean subsetMultiMode = !singleSourceMode
+                && targetSources.size() < multiSource.getAtomicSources().size();
+        IIPEDSource targetCase = singleSourceMode ? targetSources.get(0) : multiSource;
+        Map<String, FieldSchemaInfo> schema = SchemaInspector.inspect(targetSources);
+        return new TargetSearchContext(generation, multiSource, resolvedSourceIds, targetSources, targetCase,
+                singleSourceMode, subsetMultiMode, schema);
     }
 
-    private static Query buildFinalQuery(IIPEDSource targetCase, List<IPEDSource> targetSources,
-            boolean subsetMultiMode, String queryText, List<SearchFilterJSON> filters,
-            Map<String, FieldSchemaInfo> schema) throws ParseException, QueryNodeException {
+    /**
+     * Executes a pre-built Lucene base query with cursor pagination and field projection.
+     * Caller MUST hold {@link Sources#readLock()}.
+     */
+    public static SearchV2Response executeBaseQuery(TargetSearchContext ctx, Query baseQuery, String cursorContextKey,
+            Integer limitParam, String cursor, List<String> sortSpecs, List<String> fields, boolean includeBookmarks)
+            throws IOException, ParseException, QueryNodeException {
+        int maxLimit = Main.getSecurityConfig().getMaxSearchLimit();
+        int limit = limitParam != null ? limitParam : DEFAULT_LIMIT;
+        if (limit < 1 || limit > maxLimit) {
+            throw new BadRequestException("Parameter 'limit' must be between 1 and " + maxLimit);
+        }
 
+        SortPlan sortPlan = buildSortPlan(sortSpecs, ctx.schema);
+        int contextHash = CursorCodec.computeContextHash(ctx.resolvedSourceIds,
+                cursorContextKey != null ? cursorContextKey : "", null, sortSpecs);
+        DecodedCursor decodedCursor = null;
+        if (cursor != null && !cursor.isBlank()) {
+            decodedCursor = CursorCodec.decode(cursor, ctx.generation, contextHash);
+            if (sortPlan.sort != null && !(decodedCursor.scoreDoc instanceof FieldDoc)) {
+                throw new BadRequestException("Cursor is incompatible with requested sort");
+            }
+        }
+
+        Query finalQuery = buildFinalQuery(ctx, baseQuery, null);
+        return executePlannedSearch(ctx, finalQuery, limit, sortPlan, sortPlan.sortsByScore, true, includeBookmarks,
+                fields, contextHash, decodedCursor);
+    }
+
+    private static SearchV2Response executePlannedSearch(TargetSearchContext ctx, Query finalQuery, int limit,
+            SortPlan sortPlan, boolean effectiveIncludeScore, boolean includeTotal, boolean includeBookmarks,
+            List<String> fields, int contextHash, DecodedCursor decodedCursor) throws IOException {
+        IndexSearcher searcher = ctx.targetCase.getSearcher();
+        int fetchSize = limit + 1;
+        TopDocs topDocs = executeTopK(searcher, finalQuery, fetchSize, sortPlan.sort,
+                decodedCursor != null ? decodedCursor.scoreDoc : null, effectiveIncludeScore);
+
+        ScoreDoc[] scoreDocs = topDocs.scoreDocs;
+        boolean hasMore = scoreDocs.length > limit;
+        int pageCount = Math.min(limit, scoreDocs.length);
+
+        long totalValue;
+        String totalRelation;
+        boolean hasExactTotal;
+        if (includeTotal) {
+            if (decodedCursor != null && decodedCursor.hasExactTotal) {
+                totalValue = decodedCursor.exactTotal;
+                totalRelation = TotalHits.Relation.EQUAL_TO.name();
+                hasExactTotal = true;
+            } else if (topDocs.totalHits.relation() == TotalHits.Relation.EQUAL_TO) {
+                totalValue = topDocs.totalHits.value();
+                totalRelation = TotalHits.Relation.EQUAL_TO.name();
+                hasExactTotal = true;
+            } else {
+                totalValue = searcher.count(finalQuery);
+                totalRelation = TotalHits.Relation.EQUAL_TO.name();
+                hasExactTotal = true;
+            }
+        } else {
+            totalValue = topDocs.totalHits.value();
+            totalRelation = topDocs.totalHits.relation().name();
+            hasExactTotal = topDocs.totalHits.relation() == TotalHits.Relation.EQUAL_TO;
+        }
+
+        List<ProjectionTarget> targets = new ArrayList<>(pageCount);
+        for (int i = 0; i < pageCount; i++) {
+            ScoreDoc sd = scoreDocs[i];
+            IPEDSource atomicSource;
+            String sourceIdStr;
+            int sourceLuceneId;
+            if (ctx.singleSourceMode) {
+                atomicSource = ctx.targetSources.get(0);
+                sourceIdStr = ctx.resolvedSourceIds.get(0);
+                sourceLuceneId = sd.doc;
+            } else {
+                atomicSource = (IPEDSource) ctx.multiSource.getAtomicSource(sd.doc);
+                sourceIdStr = Sources.sourceIntToString.get(atomicSource.getSourceId());
+                sourceLuceneId = sd.doc - ctx.multiSource.getBaseLuceneId(atomicSource);
+            }
+            int itemId = atomicSource.getId(sourceLuceneId);
+            Float scoreVal = effectiveIncludeScore ? sd.score : null;
+            targets.add(new ProjectionTarget(i, sourceIdStr, atomicSource, itemId, sourceLuceneId, scoreVal));
+        }
+
+        List<HitV2JSON> hits = FieldProjector.project(targets, fields, includeBookmarks, ctx.schema);
+
+        String nextCursor = null;
+        if (hasMore && pageCount > 0) {
+            ScoreDoc lastDoc = scoreDocs[pageCount - 1];
+            nextCursor = CursorCodec.encode(ctx.generation, contextHash, hasExactTotal, totalValue, lastDoc);
+        }
+
+        return new SearchV2Response(totalValue, totalRelation, hits, nextCursor);
+    }
+
+    /**
+     * Collects per-segment {@link FixedBitSet}s of all matching documents in a single non-scoring pass.
+     */
+    public static MatchingDocsBitSets collectMatchingBitSets(IndexSearcher searcher, Query finalQuery)
+            throws IOException {
+        List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();
+        FixedBitSet[] bitSets = new FixedBitSet[leaves.size()];
+        long[] total = new long[1];
+
+        searcher.search(finalQuery, new SimpleCollector() {
+            private FixedBitSet currentBits;
+
+            @Override
+            protected void doSetNextReader(LeafReaderContext context) {
+                FixedBitSet bits = new FixedBitSet(context.reader().maxDoc());
+                bitSets[context.ord] = bits;
+                currentBits = bits;
+            }
+
+            @Override
+            public void collect(int doc) {
+                currentBits.set(doc);
+                total[0]++;
+            }
+
+            @Override
+            public ScoreMode scoreMode() {
+                return ScoreMode.COMPLETE_NO_SCORES;
+            }
+        });
+
+        return new MatchingDocsBitSets(leaves, bitSets, total[0]);
+    }
+
+    public static Query buildFinalQuery(TargetSearchContext ctx, String queryText, List<SearchFilterJSON> filters)
+            throws ParseException, QueryNodeException {
+        Query parsed = null;
+        if (queryText != null && !queryText.isBlank()) {
+            QueryBuilder qb = new QueryBuilder(ctx.targetCase, true);
+            parsed = qb.getQuery(queryText);
+        }
+        return buildFinalQuery(ctx, parsed, filters);
+    }
+
+    public static Query buildFinalQuery(TargetSearchContext ctx, Query baseQuery, List<SearchFilterJSON> filters)
+            throws ParseException, QueryNodeException {
         BooleanQuery.Builder builder = new BooleanQuery.Builder();
 
-        if (queryText != null && !queryText.isBlank()) {
-            QueryBuilder qb = new QueryBuilder(targetCase, true);
-            Query parsed = qb.getQuery(queryText);
-            builder.add(parsed, BooleanClause.Occur.MUST);
+        if (baseQuery != null) {
+            builder.add(baseQuery, BooleanClause.Occur.MUST);
         }
 
         // Always restrict to parent item docs (prevent content fragment leakage) and exclude treeNodes
@@ -221,16 +288,16 @@ public final class SearchV2Service {
 
         if (filters != null) {
             for (SearchFilterJSON filter : filters) {
-                Query filterQuery = FilterQueryBuilder.build(filter, targetCase, schema);
+                Query filterQuery = FilterQueryBuilder.build(filter, ctx.targetCase, ctx.schema);
                 builder.add(filterQuery, BooleanClause.Occur.FILTER);
             }
         }
 
         Query combined = builder.build();
 
-        if (subsetMultiMode) {
+        if (ctx.subsetMultiMode) {
             Set<Object> allowedKeys = new HashSet<>();
-            for (IPEDSource src : targetSources) {
+            for (IPEDSource src : ctx.targetSources) {
                 allowedKeys.addAll(SegmentRestrictedQuery.getSegmentKeys(src.getReader()));
             }
             return new SegmentRestrictedQuery(combined, allowedKeys);
@@ -333,6 +400,60 @@ public final class SearchV2Service {
             case "double" -> SortField.Type.DOUBLE;
             default -> SortField.Type.LONG;
         };
+    }
+
+    private static List<String> resolveSourceIds(List<String> requestedSources) {
+        if (requestedSources == null || requestedSources.isEmpty()) {
+            return Sources.getLoadedSourceIds();
+        }
+        LinkedHashSet<String> unique = new LinkedHashSet<>();
+        for (String id : requestedSources) {
+            if (id != null && !id.isBlank()) {
+                // Validate existence immediately (throws 404 if unknown)
+                Sources.getIPEDSource(id);
+                unique.add(id);
+            }
+        }
+        if (unique.isEmpty()) {
+            return Sources.getLoadedSourceIds();
+        }
+        return new ArrayList<>(unique);
+    }
+
+    public static final class TargetSearchContext {
+        public final long generation;
+        public final IPEDMultiSource multiSource;
+        public final List<String> resolvedSourceIds;
+        public final List<IPEDSource> targetSources;
+        public final IIPEDSource targetCase;
+        public final boolean singleSourceMode;
+        public final boolean subsetMultiMode;
+        public final Map<String, FieldSchemaInfo> schema;
+
+        TargetSearchContext(long generation, IPEDMultiSource multiSource, List<String> resolvedSourceIds,
+                List<IPEDSource> targetSources, IIPEDSource targetCase, boolean singleSourceMode,
+                boolean subsetMultiMode, Map<String, FieldSchemaInfo> schema) {
+            this.generation = generation;
+            this.multiSource = multiSource;
+            this.resolvedSourceIds = resolvedSourceIds;
+            this.targetSources = targetSources;
+            this.targetCase = targetCase;
+            this.singleSourceMode = singleSourceMode;
+            this.subsetMultiMode = subsetMultiMode;
+            this.schema = schema;
+        }
+    }
+
+    public static final class MatchingDocsBitSets {
+        public final List<LeafReaderContext> leaves;
+        public final FixedBitSet[] bitSets;
+        public final long totalHits;
+
+        MatchingDocsBitSets(List<LeafReaderContext> leaves, FixedBitSet[] bitSets, long totalHits) {
+            this.leaves = leaves;
+            this.bitSets = bitSets;
+            this.totalHits = totalHits;
+        }
     }
 
     private static final class SortPlan {

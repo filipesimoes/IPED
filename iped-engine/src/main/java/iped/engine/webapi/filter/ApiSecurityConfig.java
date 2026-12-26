@@ -1,5 +1,6 @@
 package iped.engine.webapi.filter;
 
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -10,15 +11,26 @@ import java.util.Set;
 public final class ApiSecurityConfig {
 
     public static final int DEFAULT_MAX_SEARCH_LIMIT = 1000;
+    public static final int DEFAULT_TEXT_CACHE_MAX_MB = 512;
+    public static final int DEFAULT_TEXT_PARSE_TIMEOUT_SEC = 60;
     public static final String ENV_API_TOKEN = "IPED_API_TOKEN";
 
     private final String apiToken;
     private final boolean readOnly;
     private final Set<String> corsOrigins;
     private final int maxSearchLimit;
+    private final Path textCacheDir;
+    private final int textCacheMaxMb;
+    private final int textParseTimeoutSec;
     private final long startedAtMillis;
 
     public ApiSecurityConfig(String apiToken, boolean readOnly, Set<String> corsOrigins, int maxSearchLimit) {
+        this(apiToken, readOnly, corsOrigins, maxSearchLimit, null, DEFAULT_TEXT_CACHE_MAX_MB,
+                DEFAULT_TEXT_PARSE_TIMEOUT_SEC);
+    }
+
+    public ApiSecurityConfig(String apiToken, boolean readOnly, Set<String> corsOrigins, int maxSearchLimit,
+            Path textCacheDir, int textCacheMaxMb, int textParseTimeoutSec) {
         this.apiToken = (apiToken != null && !apiToken.isEmpty()) ? apiToken : null;
         this.readOnly = readOnly;
         if (corsOrigins == null || corsOrigins.isEmpty()) {
@@ -38,7 +50,16 @@ public final class ApiSecurityConfig {
         if (maxSearchLimit <= 0) {
             throw new IllegalArgumentException("maxSearchLimit must be positive, got: " + maxSearchLimit);
         }
+        if (textCacheMaxMb <= 0) {
+            throw new IllegalArgumentException("textCacheMaxMb must be positive, got: " + textCacheMaxMb);
+        }
+        if (textParseTimeoutSec <= 0) {
+            throw new IllegalArgumentException("textParseTimeoutSec must be positive, got: " + textParseTimeoutSec);
+        }
         this.maxSearchLimit = maxSearchLimit;
+        this.textCacheDir = textCacheDir;
+        this.textCacheMaxMb = textCacheMaxMb;
+        this.textParseTimeoutSec = textParseTimeoutSec;
         this.startedAtMillis = System.currentTimeMillis();
     }
 
@@ -94,6 +115,18 @@ public final class ApiSecurityConfig {
 
     public int getMaxSearchLimit() {
         return maxSearchLimit;
+    }
+
+    public Path getTextCacheDir() {
+        return textCacheDir;
+    }
+
+    public int getTextCacheMaxMb() {
+        return textCacheMaxMb;
+    }
+
+    public int getTextParseTimeoutSec() {
+        return textParseTimeoutSec;
     }
 
     public long getStartedAtMillis() {

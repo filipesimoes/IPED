@@ -1,5 +1,6 @@
 package iped.engine.webapi.v2;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
@@ -8,18 +9,22 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.DoubleDocValuesField;
+import org.apache.lucene.document.DoublePoint;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.IntPoint;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
+import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
@@ -29,6 +34,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.NumericUtils;
 import org.glassfish.grizzly.http.server.HttpServer;
 import org.glassfish.grizzly.http.server.NetworkListener;
 import org.glassfish.jersey.grizzly2.httpserver.GrizzlyHttpServerFactory;
@@ -37,10 +43,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import iped.engine.config.Configuration;
 import iped.engine.data.IPEDSource;
+import iped.engine.data.Item;
+import iped.engine.graph.GraphTask;
 import iped.engine.lucene.analysis.AnalyzerVersion;
 import iped.engine.lucene.analysis.AppAnalyzer;
-import iped.engine.graph.GraphTask;
+import iped.engine.preview.PreviewConstants;
+import iped.engine.preview.PreviewRepository;
+import iped.engine.preview.PreviewRepositoryManager;
+import iped.engine.task.HashTask;
 import iped.engine.task.index.IndexItem;
+import iped.engine.task.regex.RegexTask;
 import iped.engine.task.similarity.ImageSimilarityTask;
 import iped.engine.webapi.Main;
 import iped.engine.webapi.Sources;
@@ -183,6 +195,37 @@ public final class WebApiV2TestFixture implements AutoCloseable {
         return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
+    public HttpResponse<String> putJson(String path, String jsonBody, Map<String, String> headers) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl() + path))
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(jsonBody != null ? jsonBody : "", StandardCharsets.UTF_8));
+        if (headers != null) {
+            headers.forEach(builder::header);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    public HttpResponse<String> delete(String path, Map<String, String> headers) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl() + path))
+                .DELETE();
+        if (headers != null) {
+            headers.forEach(builder::header);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    public HttpResponse<byte[]> getBytes(String path, Map<String, String> headers) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl() + path))
+                .GET();
+        if (headers != null) {
+            headers.forEach(builder::header);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
     public HttpResponse<String> options(String path, Map<String, String> headers) throws Exception {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(baseUrl() + path))
@@ -196,10 +239,238 @@ public final class WebApiV2TestFixture implements AutoCloseable {
     @Override
     public void close() {
         stopServer();
+        try {
+            PreviewRepositoryManager.close(new File(caseADir, IPEDSource.MODULE_DIR));
+        } catch (Exception ignored) {
+        }
+        try {
+            PreviewRepositoryManager.close(new File(caseBDir, IPEDSource.MODULE_DIR));
+        } catch (Exception ignored) {
+        }
         if (Sources.multiSource != null) {
             Sources.multiSource.close();
             Sources.multiSource = null;
         }
+    }
+
+    /**
+     * Creates a rich two-case fixture tailored for Phase 2 tests:
+     * <ul>
+     *   <li>3-level hierarchy in caseA: 0 (root) -> 1 (folder) -> 2, 3 (files)</li>
+     *   <li>Duplicate hash across caseA (id=2, id=4) and caseB (id=0); blank hash on caseA id=5</li>
+     *   <li>References: caseA id=2 references caseB id=0 via sharedHashes, caseB id=1 via ufed:jumpTargets,
+     *       and caseA id=3 via linkedItems</li>
+     *   <li>Real exported text files for StandardParser extraction (caseA id=2 long text, id=3 short text)</li>
+     *   <li>Previews: iped/view HTML file on caseA id=2, H2 PreviewRepository PDF on caseA id=3,
+     *       and symlink escape attempt on caseA id=4</li>
+     *   <li>Numeric single/multivalued double fields and regex:MONEY field for facets</li>
+     * </ul>
+     */
+    public static WebApiV2TestFixture createPhase2(File rootDir) throws Exception {
+        File caseADir = new File(rootDir, "caseA");
+        File caseBDir = new File(rootDir, "caseB");
+
+        String dupHash = "0123456789abcdef0123456789abcdef";
+        String h2PreviewHash = "fedcba9876543210fedcba9876543210";
+        String symlinkHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String otherHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        prepareCaseStructure(caseADir, false, false, false);
+        Configuration.getInstance().loadConfigurables(new File(caseADir, IPEDSource.MODULE_DIR).getAbsolutePath(),
+                true);
+        File moduleA = new File(caseADir, IPEDSource.MODULE_DIR);
+        File exportDirA = new File(moduleA, "export");
+        exportDirA.mkdirs();
+
+        // Create real text files for StandardParser extraction
+        StringBuilder longText = new StringBuilder();
+        for (int i = 0; i < 4000; i++) {
+            longText.append(String.format("Linha %04d: relatorio forense de auditoria digital IPED.\n", i));
+        }
+        File exportDoc2 = new File(exportDirA, "doc2.txt");
+        Files.writeString(exportDoc2.toPath(), longText.toString(), StandardCharsets.UTF_8);
+
+        File exportDoc3 = new File(exportDirA, "doc3.txt");
+        Files.writeString(exportDoc3.toPath(), "Documento curto de teste para cache LRU.", StandardCharsets.UTF_8);
+
+        // Create iped/view preview for doc2
+        Path viewDirA = moduleA.toPath().resolve(PreviewConstants.VIEW_FOLDER_NAME);
+        Path viewFile2 = viewDirA.resolve("0").resolve("1").resolve(dupHash.toUpperCase() + ".html");
+        Files.createDirectories(viewFile2.getParent());
+        Files.writeString(viewFile2, "<html><body><div id='chat'>Preview Chat HTML</div></body></html>",
+                StandardCharsets.UTF_8);
+
+        // Create symlink pointing OUTSIDE iped/view for doc4 (must be blocked by PreviewV2Service)
+        Path secretOutside = rootDir.toPath().resolve("outside-secret.html");
+        Files.writeString(secretOutside, "<html>TOP SECRET OUTSIDE FILE</html>", StandardCharsets.UTF_8);
+        Path symlinkView4 = viewDirA.resolve("A").resolve("A").resolve(symlinkHash.toUpperCase() + ".html");
+        Files.createDirectories(symlinkView4.getParent());
+        Files.createSymbolicLink(symlinkView4, secretOutside);
+
+        // Create H2 PreviewRepository entry for doc3
+        PreviewRepositoryManager.configureWritable(moduleA);
+        PreviewRepository writableRepo = PreviewRepositoryManager.get(moduleA);
+        Item previewStubItem = new Item();
+        previewStubItem.setId(3);
+        previewStubItem.setHash(h2PreviewHash);
+        writableRepo.storeRawPreview(previewStubItem,
+                new ByteArrayInputStream("%PDF-1.4 synthetic preview".getBytes(StandardCharsets.UTF_8)));
+        PreviewRepositoryManager.close(moduleA);
+
+        // Register double metadata types via conf/metadataTypes.txt (loaded by IPEDSource)
+        Files.writeString(new File(new File(moduleA, "conf"), IndexItem.attrTypesFilename).toPath(),
+                "riskScore = java.lang.Double\nmultiScores = java.lang.Double\n", StandardCharsets.UTF_8);
+
+        String uuidA = "00000000-0000-0000-0000-00000000000a";
+        String uuidB = "00000000-0000-0000-0000-00000000000b";
+
+        File indexDirA = new File(moduleA, IPEDSource.INDEX_DIR);
+        try (FSDirectory dir = FSDirectory.open(indexDirA.toPath());
+                IndexWriter writer = new IndexWriter(dir,
+                        new IndexWriterConfig(AppAnalyzer.get(AnalyzerVersion.LATEST)))) {
+
+            // Doc 0: root container (no parentId)
+            Document d0 = buildItemDoc(0, "EvidenceRoot", "/EvidenceRoot", "dir", "", "application/x-directory",
+                    List.of("Documents"), 0L, "2024-01-01T00:00:00Z", "", uuidA, null, null, null, null);
+            d0.add(new StringField(BasicProps.ISROOT, "true", Field.Store.YES));
+            d0.add(new SortedDocValuesField(BasicProps.ISROOT, new BytesRef("true")));
+            d0.add(new DoublePoint("riskScore", 1.5));
+            d0.add(new DoubleDocValuesField("riskScore", 1.5));
+            d0.add(new StoredField("riskScore", 1.5));
+            writer.addDocument(d0);
+
+            // Doc 1: child of 0
+            Document d1 = buildItemDoc(1, "FolderDocs", "/EvidenceRoot/FolderDocs", "dir", "",
+                    "application/x-directory", List.of("Documents"), 100L, "2024-02-01T00:00:00Z", "", uuidA,
+                    null, null, null, null);
+            addParentFields(d1, 0, "0");
+            d1.add(new DoublePoint("riskScore", 5.5));
+            d1.add(new DoubleDocValuesField("riskScore", 5.5));
+            d1.add(new StoredField("riskScore", 5.5));
+            writer.addDocument(d1);
+
+            // Doc 2: child of 1, has dupHash, references doc3 (linkedItems), caseB/0 (sharedHashes), caseB/1 (ufed:jumpTargets)
+            Document d2 = buildItemDoc(2, "Chat_Report.txt", "/EvidenceRoot/FolderDocs/Chat_Report.txt", "txt", "txt",
+                    "text/plain", List.of("Text Documents", "Documents"), exportDoc2.length(), "2024-05-15T10:00:00Z",
+                    dupHash, uuidA, null, null, "Alice", null);
+            addParentFields(d2, 1, "0 1");
+            d2.add(new StoredField(IndexItem.SOURCE_PATH, exportDirA.getAbsolutePath()));
+            d2.add(new StoredField(IndexItem.SOURCE_DECODER, iped.utils.FileInputStreamFactory.class.getName()));
+            d2.add(new StoredField(IndexItem.ID_IN_SOURCE, "doc2.txt"));
+            d2.add(new StringField(IndexItem.HAS_PREVIEW, "true", Field.Store.YES));
+            d2.add(new SortedDocValuesField(IndexItem.HAS_PREVIEW, new BytesRef("true")));
+            d2.add(new StringField(IndexItem.PREVIEW_EXT, "html", Field.Store.YES));
+            d2.add(new SortedDocValuesField(IndexItem.PREVIEW_EXT, new BytesRef("html")));
+            d2.add(new Field(ExtraProperties.LINKED_ITEMS, "hash:" + h2PreviewHash, STORED_TOKENIZED_NO_NORMS));
+            d2.add(new Field(ExtraProperties.SHARED_HASHES, dupHash.toUpperCase(), STORED_TOKENIZED_NO_NORMS));
+            d2.add(new StringField(ExtraProperties.UFED_JUMP_TARGETS, "UFED-CaseB-Target-1", Field.Store.YES));
+            d2.add(new DoublePoint("riskScore", 9.5));
+            d2.add(new DoubleDocValuesField("riskScore", 9.5));
+            d2.add(new StoredField("riskScore", 9.5));
+            d2.add(new SortedNumericDocValuesField("multiScores", NumericUtils.doubleToSortableLong(2.5)));
+            d2.add(new SortedNumericDocValuesField("multiScores", NumericUtils.doubleToSortableLong(7.5)));
+            d2.add(new SortedSetDocValuesField(RegexTask.REGEX_PREFIX + "MONEY", new BytesRef("R$ 1.500,00")));
+            d2.add(new SortedSetDocValuesField(RegexTask.REGEX_PREFIX + "MONEY", new BytesRef("R$ 250,00")));
+            writer.addDocument(d2);
+
+            // Doc 3: child of 1, has h2PreviewHash + H2 preview + short text
+            Document d3 = buildItemDoc(3, "Contrato.pdf", "/EvidenceRoot/FolderDocs/Contrato.pdf", "pdf", "pdf",
+                    "application/pdf", List.of("PDF Documents"), 20480L, "2024-06-20T12:00:00Z", h2PreviewHash,
+                    uuidA, null, null, "Bob", null);
+            addParentFields(d3, 1, "0 1");
+            d3.add(new StoredField(IndexItem.SOURCE_PATH, exportDirA.getAbsolutePath()));
+            d3.add(new StoredField(IndexItem.SOURCE_DECODER, iped.utils.FileInputStreamFactory.class.getName()));
+            d3.add(new StoredField(IndexItem.ID_IN_SOURCE, "doc3.txt"));
+            d3.add(new Field(HashTask.HASH.MD5.toString(), h2PreviewHash, STORED_TOKENIZED_NO_NORMS));
+            d3.add(new StringField(IndexItem.HAS_PREVIEW, "true", Field.Store.YES));
+            d3.add(new SortedDocValuesField(IndexItem.HAS_PREVIEW, new BytesRef("true")));
+            d3.add(new StringField(IndexItem.PREVIEW_EXT, "pdf", Field.Store.YES));
+            d3.add(new SortedDocValuesField(IndexItem.PREVIEW_EXT, new BytesRef("pdf")));
+            d3.add(new DoublePoint("riskScore", 5.5));
+            d3.add(new DoubleDocValuesField("riskScore", 5.5));
+            d3.add(new StoredField("riskScore", 5.5));
+            d3.add(new SortedNumericDocValuesField("multiScores", NumericUtils.doubleToSortableLong(7.5)));
+            d3.add(new SortedSetDocValuesField(RegexTask.REGEX_PREFIX + "MONEY", new BytesRef("R$ 50.000,00")));
+            writer.addDocument(d3);
+
+            // Doc 4: child of 1, intra-case duplicate of doc2 (dupHash) + symlink view escape test via symlinkHash
+            Document d4 = buildItemDoc(4, "Chat_Report_Copy.txt", "/EvidenceRoot/FolderDocs/Chat_Report_Copy.txt",
+                    "txt", "txt", "text/plain", List.of("Text Documents"), 5000L, "2024-05-16T10:00:00Z", dupHash,
+                    uuidA, null, null, "Alice", null);
+            addParentFields(d4, 1, "0 1");
+            writer.addDocument(d4);
+
+            // Doc 5: symlink view escape test item (hash = symlinkHash, no real preview inside view)
+            Document d5 = buildItemDoc(5, "SymlinkTest.html", "/EvidenceRoot/SymlinkTest.html", "html", "html",
+                    "text/html", List.of("Documents"), 500L, "2024-07-01T10:00:00Z", symlinkHash, uuidA, null,
+                    null, null, null);
+            addParentFields(d5, 0, "0");
+            d5.add(new StringField(IndexItem.HAS_PREVIEW, "true", Field.Store.YES));
+            d5.add(new SortedDocValuesField(IndexItem.HAS_PREVIEW, new BytesRef("true")));
+            d5.add(new StringField(IndexItem.PREVIEW_EXT, "html", Field.Store.YES));
+            d5.add(new SortedDocValuesField(IndexItem.PREVIEW_EXT, new BytesRef("html")));
+            writer.addDocument(d5);
+
+            // Doc 6: blank hash (must never match duplicates)
+            Document d6 = buildItemDoc(6, "EmptyHash.bin", "/EvidenceRoot/EmptyHash.bin", "bin", "bin",
+                    "application/octet-stream", List.of("Documents"), 10L, "2024-07-02T10:00:00Z", "", uuidA,
+                    null, null, null, null);
+            addParentFields(d6, 0, "0");
+            writer.addDocument(d6);
+
+            writer.setLiveCommitData(
+                    Map.of(AnalyzerVersion.COMMIT_DATA_KEY, String.valueOf(AnalyzerVersion.LATEST)).entrySet());
+            writer.commit();
+        }
+
+        // Case B: cross-case duplicate (id=0 with dupHash) and UFED target (id=1 with ufed:id)
+        prepareCaseStructure(caseBDir, false, false, false);
+        File indexDirB = new File(new File(caseBDir, IPEDSource.MODULE_DIR), IPEDSource.INDEX_DIR);
+        try (FSDirectory dir = FSDirectory.open(indexDirB.toPath());
+                IndexWriter writer = new IndexWriter(dir,
+                        new IndexWriterConfig(AppAnalyzer.get(AnalyzerVersion.LATEST)))) {
+
+            Document b0 = buildItemDoc(0, "External_Dup.txt", "/Backup/External_Dup.txt", "txt", "txt", "text/plain",
+                    List.of("Text Documents"), 5000L, "2024-08-01T00:00:00Z", dupHash, uuidB, null, null,
+                    "Carlos", null);
+            b0.add(new Field(HashTask.HASH.MD5.toString(), dupHash, STORED_TOKENIZED_NO_NORMS));
+            writer.addDocument(b0);
+
+            Document b1 = buildItemDoc(1, "UFED_Message.html", "/Backup/UFED_Message.html", "html", "html",
+                    "text/html", List.of("Documents"), 1024L, "2024-08-02T00:00:00Z", otherHash, uuidB, null,
+                    null, null, null);
+            b1.add(new StringField(ExtraProperties.UFED_ID, "UFED-CaseB-Target-1", Field.Store.YES));
+            writer.addDocument(b1);
+
+            writer.setLiveCommitData(
+                    Map.of(AnalyzerVersion.COMMIT_DATA_KEY, String.valueOf(AnalyzerVersion.LATEST)).entrySet());
+            writer.commit();
+        }
+
+        IPEDSource srcA = new IPEDSource(caseADir);
+        IPEDSource srcB = new IPEDSource(caseBDir);
+
+        int bmSuspeito = srcA.getBookmarks().newBookmark("Suspeito");
+        srcA.getBookmarks().addBookmark(Arrays.asList(2, 3), bmSuspeito);
+        srcA.getBookmarks().setBookmarkComment(bmSuspeito, "Itens prioritarios");
+
+        int bmCasoB = srcB.getBookmarks().newBookmark("ExclusivoB");
+        srcB.getBookmarks().addBookmark(List.of(0), bmCasoB);
+
+        Map<String, IPEDSource> map = new LinkedHashMap<>();
+        map.put("caseA", srcA);
+        map.put("caseB", srcB);
+        Sources.initFromSources(map);
+
+        return new WebApiV2TestFixture(rootDir, caseADir, caseBDir, srcA, srcB);
+    }
+
+    private static void addParentFields(Document doc, int parentId, String parentIds) {
+        doc.add(new IntPoint(BasicProps.PARENTID, parentId));
+        doc.add(new StoredField(BasicProps.PARENTID, parentId));
+        doc.add(new NumericDocValuesField(BasicProps.PARENTID, parentId));
+        doc.add(new Field(BasicProps.PARENTIDs, parentIds, STORED_TOKENIZED_NO_NORMS));
+        doc.add(new SortedDocValuesField(BasicProps.PARENTIDs, new BytesRef(parentIds)));
     }
 
     private static void prepareCaseStructure(File caseDir, boolean withNeo4j, boolean withOcrDb, boolean isReport)

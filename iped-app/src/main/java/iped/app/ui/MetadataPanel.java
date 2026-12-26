@@ -45,11 +45,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import iped.app.ui.columns.ColumnsManager;
-import iped.app.metadata.CountComparator;
 import iped.app.metadata.MetadataSearch;
-import iped.app.metadata.MoneyCount;
-import iped.app.metadata.ValueCount;
 import iped.app.metadata.ValueCountQueryFilter;
+import iped.engine.metadata.CountComparator;
+import iped.engine.metadata.MoneyCount;
+import iped.engine.metadata.ValueCount;
 import iped.app.ui.controls.HintTextField;
 import iped.app.ui.controls.HoverButton;
 import iped.engine.search.MultiSearchResult;

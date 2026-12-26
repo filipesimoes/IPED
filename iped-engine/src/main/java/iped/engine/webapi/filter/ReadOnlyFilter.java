@@ -56,6 +56,7 @@ public class ReadOnlyFilter implements ContainerRequestFilter {
     private boolean isReadOnlyPostEndpoint(String normalizedPath) {
         return "v2/search".equals(normalizedPath)
                 || "v2/docs".equals(normalizedPath)
+                || "v2/facets".equals(normalizedPath)
                 || V1_DOCS_BATCH_PATTERN.matcher(normalizedPath).matches();
     }
 }

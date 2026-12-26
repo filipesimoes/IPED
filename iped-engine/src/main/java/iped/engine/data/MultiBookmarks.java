@@ -193,13 +193,21 @@ public class MultiBookmarks implements Serializable, IMultiBookmarks {
     }
 
     public void setBookmarkComment(String bookmarkName, String comment) {
-        for (IBookmarks m : map.values())
-            m.setBookmarkComment(m.getBookmarkId(bookmarkName), comment);
+        for (IBookmarks m : map.values()) {
+            int bookmarkId = m.getBookmarkId(bookmarkName);
+            if (bookmarkId != -1) {
+                m.setBookmarkComment(bookmarkId, comment);
+            }
+        }
     }
 
     public String getBookmarkComment(String bookmarkName) {
         for (IBookmarks m : map.values()) {
-            String comm = m.getBookmarkComment(m.getBookmarkId(bookmarkName));
+            int bookmarkId = m.getBookmarkId(bookmarkName);
+            if (bookmarkId == -1) {
+                continue;
+            }
+            String comm = m.getBookmarkComment(bookmarkId);
             if (comm != null)
                 return comm;
         }

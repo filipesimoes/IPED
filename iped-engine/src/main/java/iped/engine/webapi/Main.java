@@ -3,6 +3,8 @@ package iped.engine.webapi;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.Set;
 import java.util.logging.ConsoleHandler;
@@ -131,6 +133,9 @@ public class Main {
             boolean readOnly = false;
             Set<String> corsOrigins = Collections.emptySet();
             int maxSearchLimit = ApiSecurityConfig.DEFAULT_MAX_SEARCH_LIMIT;
+            Path textCacheDir = null;
+            int textCacheMaxMb = ApiSecurityConfig.DEFAULT_TEXT_CACHE_MAX_MB;
+            int textParseTimeoutSec = ApiSecurityConfig.DEFAULT_TEXT_PARSE_TIMEOUT_SEC;
 
             for (String arg : args) {
                 if (arg.startsWith("--host=")) {
@@ -154,6 +159,16 @@ public class Main {
                 } else if (arg.startsWith("--max-search-limit=")) {
                     maxSearchLimit = Integer.parseInt(arg.substring("--max-search-limit=".length()));
 
+                } else if (arg.startsWith("--text-cache-dir=")) {
+                    String dir = arg.substring("--text-cache-dir=".length()).trim();
+                    textCacheDir = dir.isEmpty() ? null : Paths.get(dir);
+
+                } else if (arg.startsWith("--text-cache-max-mb=")) {
+                    textCacheMaxMb = Integer.parseInt(arg.substring("--text-cache-max-mb=".length()));
+
+                } else if (arg.startsWith("--text-parse-timeout-sec=")) {
+                    textParseTimeoutSec = Integer.parseInt(arg.substring("--text-parse-timeout-sec=".length()));
+
                 } else {
                     printHelp();
                     System.exit(-1);
@@ -164,7 +179,8 @@ public class Main {
                 printHelp();
                 System.exit(-1);
             }
-            ApiSecurityConfig config = new ApiSecurityConfig(apiToken, readOnly, corsOrigins, maxSearchLimit);
+            ApiSecurityConfig config = new ApiSecurityConfig(apiToken, readOnly, corsOrigins, maxSearchLimit,
+                    textCacheDir, textCacheMaxMb, textParseTimeoutSec);
             startServer(host, port, urlToAskSources, config);
             System.out.println(String.format("Jersey app started with WADL available at \n%sapplication.wadl\n",
                     "http://" + host + ":" + port + "/"));
@@ -182,5 +198,8 @@ public class Main {
         System.out.println("--read-only\t\t\tblock mutating endpoints with 403 Forbidden");
         System.out.println("--cors-origins=<list>\t\tcomma-separated allowed origins or '*'");
         System.out.println("--max-search-limit=<n>\t\tmaximum /v2/search page size (default: 1000)");
+        System.out.println("--text-cache-dir=<path>\t\tdirectory for persistent /text LRU disk cache (default: temp dir)");
+        System.out.println("--text-cache-max-mb=<mb>\tmax size in MB for /text LRU disk cache (default: 512)");
+        System.out.println("--text-parse-timeout-sec=<s>\tper-document timeout in seconds for /text parsing (default: 60)");
     }
 }

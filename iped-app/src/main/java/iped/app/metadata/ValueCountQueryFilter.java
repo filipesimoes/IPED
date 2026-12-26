@@ -6,6 +6,8 @@ import java.util.Set;
 import org.apache.lucene.search.Query;
 
 import iped.app.ui.App;
+import iped.engine.metadata.RangeCount;
+import iped.engine.metadata.ValueCount;
 import iped.engine.search.QueryBuilder;
 import iped.exception.ParseException;
 import iped.exception.QueryNodeException;
