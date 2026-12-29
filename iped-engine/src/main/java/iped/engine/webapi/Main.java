@@ -1,6 +1,7 @@
 package iped.engine.webapi;
 
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.InetAddress;
 import java.net.URI;
 import java.nio.file.Path;
@@ -21,7 +22,11 @@ import io.swagger.models.Swagger;
 import io.swagger.models.auth.ApiKeyAuthDefinition;
 import io.swagger.models.auth.In;
 import iped.engine.Version;
+import iped.engine.data.IPEDSource;
+import iped.engine.preview.PreviewRepositoryManager;
 import iped.engine.webapi.filter.ApiSecurityConfig;
+import iped.engine.webapi.mcp.McpDispatcher;
+import iped.engine.webapi.mcp.McpStdioServer;
 
 /**
  * Main class.
@@ -125,6 +130,20 @@ public class Main {
      * @throws IOException
      */
     public static void main(String[] args) throws Exception {
+        // Isolate stdout immediately in --mcp-stdio mode before any logger/Lucene/Tika/SleuthKit init
+        PrintStream mcpOut = null;
+        boolean mcpStdio = false;
+        for (String arg : args) {
+            if ("--mcp-stdio".equals(arg)) {
+                mcpStdio = true;
+                break;
+            }
+        }
+        if (mcpStdio) {
+            mcpOut = System.out;
+            System.setOut(System.err);
+        }
+
         try {
             String host = "127.0.0.1";
             int port = 8080;
@@ -153,6 +172,9 @@ public class Main {
                 } else if (arg.equals("--read-only")) {
                     readOnly = true;
 
+                } else if (arg.equals("--mcp-stdio")) {
+                    mcpStdio = true;
+
                 } else if (arg.startsWith("--cors-origins=")) {
                     corsOrigins = ApiSecurityConfig.parseCorsOrigins(arg.substring("--cors-origins=".length()));
 
@@ -179,14 +201,53 @@ public class Main {
                 printHelp();
                 System.exit(-1);
             }
-            ApiSecurityConfig config = new ApiSecurityConfig(apiToken, readOnly, corsOrigins, maxSearchLimit,
-                    textCacheDir, textCacheMaxMb, textParseTimeoutSec);
+            ApiSecurityConfig config = new ApiSecurityConfig(
+                    mcpStdio ? null : apiToken,
+                    readOnly,
+                    mcpStdio ? Collections.emptySet() : corsOrigins,
+                    maxSearchLimit,
+                    textCacheDir,
+                    textCacheMaxMb,
+                    textParseTimeoutSec);
+
+            if (mcpStdio) {
+                setSecurityConfig(config);
+                try {
+                    Sources.init(urlToAskSources);
+                    new McpStdioServer(McpDispatcher.createDefault()).run(System.in, mcpOut);
+                } finally {
+                    closeLoadedResources();
+                }
+                System.exit(0);
+            }
+
             startServer(host, port, urlToAskSources, config);
             System.out.println(String.format("Jersey app started with WADL available at \n%sapplication.wadl\n",
                     "http://" + host + ":" + port + "/"));
         } catch (Throwable e) {
             LOGGER.log(Level.SEVERE, "Start server failed", e);
             LOGGER.log(Level.SEVERE, "With cause:", e.getCause());
+            if (mcpStdio) {
+                System.exit(1);
+            }
+        }
+    }
+
+    private static void closeLoadedResources() {
+        try {
+            if (Sources.multiSource != null) {
+                for (IPEDSource src : Sources.multiSource.getAtomicSources()) {
+                    try {
+                        if (src.getModuleDir() != null) {
+                            PreviewRepositoryManager.close(src.getModuleDir());
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                Sources.multiSource.close();
+                Sources.multiSource = null;
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -195,7 +256,8 @@ public class Main {
         System.out.println("--host=<addr>\t\t\tbind address (default: 127.0.0.1)");
         System.out.println("--port=<port>\t\t\tHTTP port (default: 8080)");
         System.out.println("--api-token=<token>\t\tenable Bearer token auth (or env IPED_API_TOKEN)");
-        System.out.println("--read-only\t\t\tblock mutating endpoints with 403 Forbidden");
+        System.out.println("--read-only\t\t\tblock mutating endpoints with 403 Forbidden (hides/blocks MCP mutations)");
+        System.out.println("--mcp-stdio\t\t\trun native MCP server over STDIO instead of starting HTTP server");
         System.out.println("--cors-origins=<list>\t\tcomma-separated allowed origins or '*'");
         System.out.println("--max-search-limit=<n>\t\tmaximum /v2/search page size (default: 1000)");
         System.out.println("--text-cache-dir=<path>\t\tdirectory for persistent /text LRU disk cache (default: temp dir)");

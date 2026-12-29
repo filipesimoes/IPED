@@ -2,11 +2,13 @@ package iped.engine.webapi.v2.service;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
@@ -15,10 +17,12 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.LeafReaderContext;
 
 import iped.data.IIPEDSource;
+import iped.engine.data.IPEDMultiSource;
 import iped.engine.data.IPEDSource;
 import iped.engine.task.index.IndexItem;
 import iped.engine.task.index.IndexTask;
 import iped.engine.task.similarity.ImageSimilarityTask;
+import iped.engine.webapi.Sources;
 import iped.engine.webapi.v2.model.FieldSchemaJSON;
 import iped.properties.BasicProps;
 import iped.properties.ExtraProperties;
@@ -141,6 +145,54 @@ public final class SchemaInspector {
             result.add(info.toJSON());
         }
         return result;
+    }
+
+    public static Map<String, FieldSchemaInfo> inspectSourceOrAll(String sourceID) {
+        ReentrantReadWriteLock.ReadLock readLock = Sources.readLock();
+        readLock.lock();
+        try {
+            if (sourceID != null && !sourceID.isBlank()) {
+                IPEDSource src = Sources.getIPEDSource(sourceID);
+                return inspect(List.of(src));
+            }
+            IPEDMultiSource multi = Sources.multiSource;
+            if (multi == null || multi.getAtomicSources().isEmpty()) {
+                return Collections.emptyMap();
+            }
+            return inspect(multi.getAtomicSources());
+        } finally {
+            readLock.unlock();
+        }
+    }
+
+    public static List<FieldSchemaJSON> listFieldsForSourceOrAll(String sourceID) {
+        Map<String, FieldSchemaInfo> map = inspectSourceOrAll(sourceID);
+        List<FieldSchemaJSON> result = new ArrayList<>(map.size());
+        for (FieldSchemaInfo info : map.values()) {
+            result.add(info.toJSON());
+        }
+        return result;
+    }
+
+    public static boolean isSortable(FieldSchemaInfo info) {
+        return info != null && info.hasDocValues && info.docValuesType != DocValuesType.NONE
+                && info.docValuesType != DocValuesType.BINARY;
+    }
+
+    public static boolean isFacetable(FieldSchemaInfo info) {
+        return isSortable(info);
+    }
+
+    public static boolean isBinaryField(String rawField, Map<String, FieldSchemaInfo> schema) {
+        String canonical = canonicalFieldName(rawField);
+        if (canonical == null) {
+            return false;
+        }
+        if (KNOWN_BINARY_FIELDS.contains(canonical)) {
+            return true;
+        }
+        FieldSchemaInfo info = schema != null ? schema.get(canonical) : null;
+        return info != null && "binary".equals(info.type);
     }
 
     public static Map<String, FieldSchemaInfo> inspect(Collection<? extends IIPEDSource> sources) {

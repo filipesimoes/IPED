@@ -3,6 +3,7 @@ package iped.engine.webapi.v2.service;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,12 +18,16 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
+import javax.ws.rs.BadRequestException;
 import javax.ws.rs.NotFoundException;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.StreamingOutput;
 
 import org.apache.commons.lang3.StringUtils;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonInclude.Include;
 
 import iped.data.IItem;
 import iped.engine.data.IPEDSource;
@@ -44,13 +49,236 @@ public final class PreviewV2Service {
     private static final Pattern SAFE_EXT = Pattern.compile("^[A-Za-z0-9]{1,16}$");
     private static final String CHAT_JS_RESOURCE = "iped/parsers/util/js/chat.js";
 
+    public static final int DEFAULT_TEXT_PREVIEW_LENGTH = 16_384;
+    public static final int MAX_TEXT_PREVIEW_LENGTH = 65_536;
+
     private static final String PREVIEW_CSP = buildPreviewCsp();
+
+    @JsonInclude(Include.NON_NULL)
+    public static final class PreviewReadResult {
+        private final String source;
+        private final int id;
+        private final boolean available;
+        private final boolean textual;
+        private final String mediaType;
+        private final Long offset;
+        private final Integer length;
+        private final Long totalChars;
+        private final Boolean hasMore;
+        private final Long nextOffset;
+        private final String text;
+        private final String message;
+
+        private PreviewReadResult(String source, int id, boolean available, boolean textual, String mediaType,
+                Long offset, Integer length, Long totalChars, Boolean hasMore, Long nextOffset, String text,
+                String message) {
+            this.source = source;
+            this.id = id;
+            this.available = available;
+            this.textual = textual;
+            this.mediaType = mediaType;
+            this.offset = offset;
+            this.length = length;
+            this.totalChars = totalChars;
+            this.hasMore = hasMore;
+            this.nextOffset = nextOffset;
+            this.text = text;
+            this.message = message;
+        }
+
+        public static PreviewReadResult textual(String source, int id, String mediaType, long offset, long totalChars,
+                String text) {
+            int returnedLen = text.length();
+            boolean more = (offset + returnedLen) < totalChars;
+            Long next = more ? (offset + returnedLen) : null;
+            return new PreviewReadResult(source, id, true, true, mediaType, offset, returnedLen, totalChars, more, next,
+                    text, null);
+        }
+
+        public static PreviewReadResult binary(String source, int id, String mediaType) {
+            String msg = "Preview has binary mediaType '" + mediaType
+                    + "' and cannot be returned as text. Use iped_read_document_text to extract paginated text content.";
+            return new PreviewReadResult(source, id, true, false, mediaType, null, null, null, null, null, null, msg);
+        }
+
+        public static PreviewReadResult unavailable(String source, int id, String itemMediaType) {
+            String detected = (itemMediaType != null && !itemMediaType.isBlank()) ? itemMediaType : "unknown";
+            String msg = "No pre-generated preview is available for this document (item mediaType: '" + detected
+                    + "'). Use iped_read_document_text to extract paginated text content.";
+            return new PreviewReadResult(source, id, false, false, detected, null, null, null, null, null, null, msg);
+        }
+
+        public String getSource() {
+            return source;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public boolean isAvailable() {
+            return available;
+        }
+
+        public boolean isTextual() {
+            return textual;
+        }
+
+        public String getMediaType() {
+            return mediaType;
+        }
+
+        public Long getOffset() {
+            return offset;
+        }
+
+        public Integer getLength() {
+            return length;
+        }
+
+        public Long getTotalChars() {
+            return totalChars;
+        }
+
+        public Boolean getHasMore() {
+            return hasMore;
+        }
+
+        public Long getNextOffset() {
+            return nextOffset;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public String getMessage() {
+            return message;
+        }
+    }
 
     private PreviewV2Service() {
     }
 
     public static String getPreviewCsp() {
         return PREVIEW_CSP;
+    }
+
+    public static PreviewReadResult readTextPreviewPage(String sourceID, int id, long offset, int length)
+            throws IOException {
+        if (offset < 0) {
+            throw new BadRequestException("Parameter 'offset' must be >= 0");
+        }
+        if (length < 1 || length > MAX_TEXT_PREVIEW_LENGTH) {
+            throw new BadRequestException(
+                    "Parameter 'length' must be between 1 and " + MAX_TEXT_PREVIEW_LENGTH);
+        }
+
+        IPEDSource src;
+        IItem item;
+        ReentrantReadWriteLock.ReadLock readLock = Sources.readLock();
+        readLock.lock();
+        try {
+            src = Sources.getIPEDSource(sourceID);
+            RelationV2Service.resolveLuceneIdOrThrow(src, sourceID, id);
+            item = src.getItemByID(id);
+        } finally {
+            readLock.unlock();
+        }
+
+        if (item == null) {
+            throw new NotFoundException("Document " + id + " not found in source '" + sourceID + "'");
+        }
+
+        try {
+            String itemMediaType = item.getMediaType() != null ? item.getMediaType().toString() : null;
+
+            // 1. Try iped/view filesystem folder with strict canonical confinement
+            Path confinedViewFile = resolveConfinedViewFile(src, item);
+            if (confinedViewFile != null) {
+                String contentType = resolveContentType(confinedViewFile.getFileName().toString(),
+                        item.getPreviewExt());
+                String baseMime = stripCharset(contentType);
+                if (!isTextualMediaType(baseMime)) {
+                    return PreviewReadResult.binary(sourceID, id, baseMime);
+                }
+                try (InputStream is = Files.newInputStream(confinedViewFile)) {
+                    PagedText paged = readPagedText(is, offset, length);
+                    return PreviewReadResult.textual(sourceID, id, baseMime, offset, paged.totalChars, paged.text);
+                }
+            }
+
+            // 2. Try read-only H2 PreviewRepository
+            if (item.hasPreview()) {
+                try {
+                    PreviewRepository repo = PreviewRepositoryManager.getOrConfigureReadOnly(src.getModuleDir());
+                    if (repo != null && repo.previewExists(item)) {
+                        String contentType = resolveContentType(null, item.getPreviewExt());
+                        String baseMime = stripCharset(contentType);
+                        if (!isTextualMediaType(baseMime)) {
+                            return PreviewReadResult.binary(sourceID, id, baseMime);
+                        }
+                        PagedText[] holder = new PagedText[1];
+                        repo.consumePreview(item, is -> holder[0] = readPagedText(is, offset, length));
+                        PagedText paged = holder[0] != null ? holder[0] : new PagedText("", 0L);
+                        return PreviewReadResult.textual(sourceID, id, baseMime, offset, paged.totalChars, paged.text);
+                    }
+                } catch (SQLException e) {
+                    LOGGER.log(Level.WARNING, "Failed to query PreviewRepository for " + sourceID + "/" + id, e);
+                }
+            }
+
+            return PreviewReadResult.unavailable(sourceID, id, itemMediaType);
+        } finally {
+            try {
+                item.dispose();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static boolean isTextualMediaType(String baseMime) {
+        if (baseMime == null || baseMime.isBlank()) {
+            return false;
+        }
+        String lower = baseMime.toLowerCase(Locale.ROOT);
+        return lower.startsWith("text/")
+                || "application/xhtml+xml".equals(lower)
+                || "application/json".equals(lower)
+                || "application/xml".equals(lower);
+    }
+
+    private static String stripCharset(String contentType) {
+        if (contentType == null) {
+            return "application/octet-stream";
+        }
+        int semi = contentType.indexOf(';');
+        return (semi >= 0 ? contentType.substring(0, semi) : contentType).trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static PagedText readPagedText(InputStream is, long offset, int length) throws IOException {
+        InputStreamReader reader = new InputStreamReader(is, StandardCharsets.UTF_8);
+        char[] buf = new char[8192];
+        StringBuilder out = new StringBuilder(Math.min(length, 8192));
+        long totalChars = 0L;
+        long endExclusive = offset + length;
+        int read;
+        while ((read = reader.read(buf)) != -1) {
+            long chunkStart = totalChars;
+            long chunkEnd = chunkStart + read;
+            if (chunkEnd > offset && chunkStart < endExclusive) {
+                int copyStart = (int) Math.max(0L, offset - chunkStart);
+                int copyEnd = (int) Math.min(read, endExclusive - chunkStart);
+                if (copyEnd > copyStart) {
+                    out.append(buf, copyStart, copyEnd - copyStart);
+                }
+            }
+            totalChars = chunkEnd;
+        }
+        return new PagedText(out.toString(), totalChars);
+    }
+
+    private record PagedText(String text, long totalChars) {
     }
 
     public static Response getPreview(String sourceID, int id) throws IOException {

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 public class BookmarkCreateV2Request {
 
     private String comment;
+    private String color;
     private Boolean inReport;
     private List<String> sources;
 
@@ -20,6 +21,14 @@ public class BookmarkCreateV2Request {
 
     public void setComment(String comment) {
         this.comment = comment;
+    }
+
+    public String getColor() {
+        return color;
+    }
+
+    public void setColor(String color) {
+        this.color = color;
     }
 
     public Boolean getInReport() {

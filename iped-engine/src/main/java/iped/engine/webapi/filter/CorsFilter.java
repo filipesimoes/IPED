@@ -24,7 +24,8 @@ import iped.engine.webapi.Main;
 public class CorsFilter implements ContainerRequestFilter, ContainerResponseFilter {
 
     private static final String ALLOWED_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
-    private static final String ALLOWED_HEADERS = "Authorization, Content-Type, Accept";
+    private static final String ALLOWED_HEADERS = "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id";
+    private static final String EXPOSED_HEADERS = "MCP-Protocol-Version";
 
     @Override
     public void filter(ContainerRequestContext requestContext) throws IOException {
@@ -44,6 +45,7 @@ public class CorsFilter implements ContainerRequestFilter, ContainerResponseFilt
                 builder.header("Access-Control-Allow-Origin", allowOrigin);
                 builder.header("Access-Control-Allow-Methods", ALLOWED_METHODS);
                 builder.header("Access-Control-Allow-Headers", ALLOWED_HEADERS);
+                builder.header("Access-Control-Expose-Headers", EXPOSED_HEADERS);
                 builder.header("Access-Control-Max-Age", "3600");
                 builder.header("Vary", "Origin");
                 requestContext.abortWith(builder.build());
@@ -69,6 +71,7 @@ public class CorsFilter implements ContainerRequestFilter, ContainerResponseFilt
             headers.putSingle("Access-Control-Allow-Origin", config.isWildcardCors() ? "*" : origin);
             headers.putSingle("Access-Control-Allow-Methods", ALLOWED_METHODS);
             headers.putSingle("Access-Control-Allow-Headers", ALLOWED_HEADERS);
+            headers.putSingle("Access-Control-Expose-Headers", EXPOSED_HEADERS);
             headers.putSingle("Vary", "Origin");
         }
     }

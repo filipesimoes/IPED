@@ -78,6 +78,9 @@ public final class BookmarksV2Service {
 
     public static BookmarkInfoV2JSON createBookmark(String rawName, BookmarkCreateV2Request request) {
         String name = validateBookmarkName(rawName);
+        Color parsedColor = (request != null && request.getColor() != null && !request.getColor().isBlank())
+                ? parseHexColor(request.getColor())
+                : null;
         ReentrantReadWriteLock.ReadLock readLock = Sources.readLock();
         readLock.lock();
         try {
@@ -96,6 +99,9 @@ public final class BookmarksV2Service {
                     }
                     if (request != null && request.getComment() != null) {
                         bm.setBookmarkComment(bmId, request.getComment());
+                    }
+                    if (parsedColor != null) {
+                        bm.setBookmarkColor(bmId, parsedColor);
                     }
                     if (request != null && request.getInReport() != null) {
                         bm.setInReport(bmId, request.getInReport());
@@ -352,6 +358,20 @@ public final class BookmarksV2Service {
         }
 
         return new BookmarkInfoV2JSON(name, totalCount, countsBySource, comment, inReport, colorHex);
+    }
+
+    private static Color parseHexColor(String rawColor) {
+        String trimmed = rawColor.trim();
+        String hex = trimmed.startsWith("#") ? trimmed.substring(1) : trimmed;
+        if (hex.length() != 6) {
+            throw new BadRequestException("Invalid color '" + rawColor + "'. Expected hex format '#RRGGBB'");
+        }
+        try {
+            int rgb = Integer.parseInt(hex, 16);
+            return new Color(rgb);
+        } catch (NumberFormatException e) {
+            throw new BadRequestException("Invalid color '" + rawColor + "'. Expected hex format '#RRGGBB'");
+        }
     }
 
     private static String validateBookmarkName(String rawName) {
